@@ -24,6 +24,8 @@ import android.provider.Settings
 import android.util.Base64
 import android.util.Size
 import android.view.View
+import android.view.KeyEvent
+import android.media.Image
 import android.view.WindowManager
 import android.graphics.BitmapFactory
 import android.graphics.Bitmap
@@ -42,6 +44,8 @@ import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -81,6 +85,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var preview: PreviewView
     private lateinit var analysisExecutor: ExecutorService
     private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    @Volatile private var capturing = false
     private var cameraProvider: ProcessCameraProvider? = null
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
@@ -214,12 +220,31 @@ class MainActivity : AppCompatActivity() {
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                 analysis.setAnalyzer(analysisExecutor) { proxy -> analyze(proxy) }
+                // Sharp still photos (about 4 MP, same 16:9 view as the screen) for reliable reads
+                val cap = ImageCapture.Builder()
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(Size(2560, 1440), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                            )
+                            .build()
+                    )
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .build()
                 provider.unbindAll()
-                val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, analysis)
+                val cam = try {
+                    provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, analysis, cap).also { imageCapture = cap }
+                } catch (e: Exception) {
+                    // some phones can't run three camera streams at once: keep live reading without stills
+                    imageCapture = null
+                    provider.unbindAll()
+                    provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, analysis)
+                }
                 camera = cam
                 scanning = true
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                js("RXN.onCameraStarted(${cam.cameraInfo.hasFlashUnit()})")
+                js("RXN.onCameraStarted(${cam.cameraInfo.hasFlashUnit()},${imageCapture != null})")
             } catch (e: Exception) {
                 preview.visibility = View.GONE
                 js("RXN.onCameraError(${q("busy:" + (e.message ?: e.javaClass.simpleName))})")
@@ -234,6 +259,9 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         camera = null
+        imageCapture = null
+        capturing = false
+        busy = false
         preview.visibility = View.GONE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -241,7 +269,7 @@ class MainActivity : AppCompatActivity() {
     @androidx.annotation.OptIn(markerClass = [ExperimentalGetImage::class])
     private fun analyze(proxy: ImageProxy) {
         val media = proxy.image
-        if (!scanning || media == null || busy) {
+        if (!scanning || media == null || busy || capturing) {
             proxy.close()
             return
         }
@@ -260,6 +288,104 @@ class MainActivity : AppCompatActivity() {
                 busy = false
                 proxy.close()
             }
+    }
+
+    // ---------------------------------------------------------------- sharp still photo
+
+    private fun captureStill() {
+        val cap = imageCapture
+        if (cap == null) {
+            js("RXN.onStillError(${q("unavailable")})")
+            return
+        }
+        if (capturing || !scanning) return
+        capturing = true
+        busy = true // live reading pauses while the photo is read
+        js("RXN.onShutter()")
+        val t0 = SystemClock.elapsedRealtime()
+        var fired = false
+        val take: () -> Unit = {
+            if (!fired) {
+                fired = true
+                cap.takePicture(ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageCapturedCallback() {
+                    @androidx.annotation.OptIn(markerClass = [ExperimentalGetImage::class])
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val media = image.image
+                        if (media == null) {
+                            image.close()
+                            doneCapture()
+                            js("RXN.onStillError(${q("no image")})")
+                            return
+                        }
+                        val rot = image.imageInfo.rotationDegrees
+                        val uw = if (rot % 180 == 0) image.width else image.height
+                        val uh = if (rot % 180 == 0) image.height else image.width
+                        readStill(image, media, rot, uw, uh, 0, null, -1, 0, t0)
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        doneCapture()
+                        js("RXN.onStillError(${q(exception.message ?: "capture failed")})")
+                    }
+                })
+            }
+        }
+        // focus on the middle of the frame first (or go after 0.7 s at most)
+        val cam = camera
+        if (cam != null) {
+            try {
+                val pt = preview.meteringPointFactory.createPoint(preview.width / 2f, preview.height / 2f)
+                val f = cam.cameraControl.startFocusAndMetering(
+                    FocusMeteringAction.Builder(pt).setAutoCancelDuration(2, TimeUnit.SECONDS).build()
+                )
+                f.addListener({ take() }, ContextCompat.getMainExecutor(this))
+            } catch (_: Exception) {
+                take()
+            }
+            web.postDelayed({ take() }, 700)
+        } else {
+            take()
+        }
+    }
+
+    /** Read the photo in the last good direction first, then the others; keep the best. */
+    private fun readStill(
+        image: ImageProxy, media: Image, rot: Int, uw: Int, uh: Int,
+        i: Int, best: Text?, bestScore: Int, bestOff: Int, t0: Long
+    ) {
+        if (i >= offsets.size || bestScore >= 120) {
+            image.close()
+            doneCapture()
+            if (best == null) {
+                js("RXN.onStillError(${q("no text")})")
+            } else {
+                offIdx = offsets.indexOf(bestOff).coerceAtLeast(0)
+                js("RXN.onStill(${linesJson(best, uw, uh, bestOff)},${SystemClock.elapsedRealtime() - t0})")
+            }
+            return
+        }
+        val off = offsets[(offIdx + i) % offsets.size]
+        recognizer.process(InputImage.fromMediaImage(media, (rot + off) % 360))
+            .addOnSuccessListener { t ->
+                val sc = quality(t)
+                if (sc > bestScore) readStill(image, media, rot, uw, uh, i + 1, t, sc, off, t0)
+                else readStill(image, media, rot, uw, uh, i + 1, best, bestScore, bestOff, t0)
+            }
+            .addOnFailureListener { readStill(image, media, rot, uw, uh, i + 1, best, bestScore, bestOff, t0) }
+    }
+
+    private fun doneCapture() {
+        capturing = false
+        busy = false
+    }
+
+    /** Volume buttons are the shutter while the camera is open (easy with gloves). */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (scanning && (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) captureStill()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     /** Characters read with good confidence: the score used to pick the reading direction. */
@@ -527,6 +653,9 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }
+
+        @JavascriptInterface
+        fun capture() = runOnUiThread { captureStill() }
 
         @JavascriptInterface
         fun pickImage() = runOnUiThread { pickImage.launch("image/*") }
