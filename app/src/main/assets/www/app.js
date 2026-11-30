@@ -264,7 +264,7 @@ function onPhotoText(id, frame) {
   const toReview = reason => { DB.review.push({ id: uid('r'), photoId: id, takenAt: meta.takenAt, setId: meta.setId, f, reason }); save(); N && N.haptic && N.haptic();
     photoDone((f.person || 'Photo') + ' — needs review: ' + reason.charAt(0).toLowerCase() + reason.slice(1), 'warn');
     if (!CAM.open) toast('A photo needs review: ' + reason, 'warn', { label: 'Review', fn: () => push('review') }); render(); };
-  if (!f.person && !f.tracking) return toReview('Couldn’t read the label');
+  if (!f.person && !f.tracking && !f.toAddress) return toReview('Couldn’t read the label');
   if (!f.person) return toReview('No TO person name read');
   if (!f.tracking && !f.toAddress) return toReview('No tracking number read');
   const multiKnown = f.tracking && DB.pieces.some(p => p.tracking === f.tracking && (p.of || 0) > 1 && p.piece);
@@ -445,6 +445,7 @@ function pReview() {
         <div class="pad" style="padding:14px"><div class="row" style="justify-content:space-between"><b style="font-size:15.5px">${esc(r.f.person || 'No name read')}</b><span class="sub">${esc(fmtTime(r.takenAt))}</span></div>
         <div class="alert pink" style="margin-top:8px;padding:8px 11px;font-size:13.5px">${esc(r.reason)}</div>
         <div class="sub" style="margin-top:8px">${esc([r.f.courier, r.f.tracking, r.f.of ? (r.f.piece || '?') + ' of ' + r.f.of : ''].filter(Boolean).join(' · ') || 'No details read')}</div>
+        ${r.f.raw ? `<details style="margin-top:8px"><summary class="sub" style="min-height:36px;display:flex;align-items:center;font-weight:700">What the app read</summary><pre style="white-space:pre-wrap;font:12px/1.45 'JetBrains Mono',monospace;background:#F2F1EC;border-radius:10px;padding:10px;margin:6px 0 0;max-height:260px;overflow:auto">${esc(r.f.raw.replace(/\n?§BLK\n?/g, '\n— \n'))}</pre></details>` : ''}
         <div class="grid2" style="margin-top:12px"><button class="btn pri" style="height:52px;font-size:16px" data-a="fixReview" data-x="${r.id}">Fix and log</button><button class="btn danger" data-a="dropReview" data-x="${r.id}">Discard</button></div></div></div>`; }).join('') + '</div>';
 }
 function pBox(pg) {

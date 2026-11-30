@@ -22,7 +22,7 @@ const BI='(?:\\s*\\/\\s*(?:A|DE|DESTINATAIRE|EXPEDITEUR))?';
 const TO_RE=new RegExp('^(?:SHIP\\s*T[O0]|DELIVER(?:Y)?\\s*T[O0]|CONSIGNEE|RECIPIENT|T[O0])'+BI+'(?:\\s*[:;.\\-]+\\s*|\\s+|$)');
 const FROM_RE=new RegExp('^(?:SHIP\\s*FR[O0]M|SHIPPER|SENDER|RETURN\\s*(?:T[O0]|ADDRESS)|FR[O0]M|R[O0]M(?=\\s*\\/\\s*DE))'+BI+'(?:\\s*[:;.\\-]+\\s*|\\s+|$)');
 const STOP=/^(?:PIECES?|PCS?|PCE|PKG|SHIPMENT|SHIP\s*DATE|SHIP\s*VIA|TRACKING|TRK|TRACK|WEIGHT|POIDS|WGT|WT|REF(?:ERENCE)?|DATE|SERVICE|ACC(?:OUN)?T|INVOICE|DIMS?|BILL|WAY\s*BILL|LOAD|CARRIER|ORDER|AWB|WAYBILL|PIN|ROUTE|DEPOT|GROUND|EXPRESS|PRIORITY|PACKING|CANPAR|UPS|FEDEX|FED EX|PUROLATOR|DHL|INTELCOM|CANADA POST|POSTES CANADA|EXPEDITED)\b/;
-const PIECE_RE=/\b(?:PIECES?|PCE|PCS?|PKG|PACKAGE|BOX|PARCEL|COLIS|CTN|CARTON)\s*(?:NO\.?|#)?\s*[:.]?\s*(\d{1,3})\s*(?:OF|0F|DE|\/|-|OUT OF)\s*(\d{1,3})\b/;
+const PIECE_RE=/\b(?:PIECES?|PCE|PCS?|PKG|PACKAGE|BOX|PARCEL|COLIS|CTN|CARTON)\s*(?:NO\.?|#)?\s*[:.]?\s*(\d{1,3})\s*(?:OF\s*\/\s*DE|DE\s*\/\s*OF|OF|0F|DE|\/|-|OUT OF)\s*(\d{1,3})\b/;
 const SIDE=/^(?:SHIP\s*DATE|DATE|WEIGHT|POIDS|WGT|WT|REF(?:ERENCE)?|SERVICE|ACC(?:OUN)?T|INVOICE|DIMS?|ROUTE|DEPOT|GROUND|EXPRESS|PRIORITY)\b/;
 const PIECE2=/\b(\d{1,3})\s*(?:OF|0F)\s*(\d{1,3})\b/;
 const COLHEAD=/\b(SHIP\s*FR[O0]M|SHIP\s*T[O0]|FR[O0]M|T[O0]|SHIPPER|CONSIGNEE|SOLD\s*TO|BILL\s*TO)\b\s*[:/]/;
@@ -227,6 +227,14 @@ function parse(text,conf){
 function byBlocks(L){
   const m=new Map();L.forEach(x=>{if(!m.has(x.bk))m.set(x.bk,[]);m.get(x.bk).push(x);});
   const B=[...m.values()].map(ls=>{ls.sort((a,b)=>(a.tp+a.b)/2-(b.tp+b.b)/2||a.l-b.l);return {ls,l:Math.min(...ls.map(x=>x.l)),tp:Math.min(...ls.map(x=>x.tp)),b:Math.max(...ls.map(x=>x.b))};});
+  B.forEach(b=>{b.r=Math.max(...b.ls.map(x=>x.r));});
+  // a label header printed in its own box ("TO/A", "FROM/DE", "SHIP TO") belongs to the block right under it
+  const isHead=b=>b.ls.length<=2&&b.ls.every(x=>{const u=norm(x.t);const m=u.match(TO_RE)||u.match(FROM_RE);return m&&!u.slice(m[0].length).replace(/[^A-Z0-9]/g,'');});
+  for(const h of B.filter(isHead)){const hh=h.b-h.tp;let best=null,bd=1e9;
+    for(const b of B){if(b===h||isHead(b))continue;const gap=b.tp-h.b;const ov=Math.min(h.r,b.r)-Math.max(h.l,b.l);
+      if(gap>-0.5*hh&&gap<4*hh&&(ov>0||Math.abs(b.l-h.l)<3*hh)&&gap<bd){bd=gap;best=b;}}
+    if(best){best.ls=h.ls.concat(best.ls);best.tp=Math.min(best.tp,h.tp);best.l=Math.min(best.l,h.l);h.ls=[];}}
+  for(let i=B.length-1;i>=0;i--)if(!B[i].ls.length)B.splice(i,1);
   B.sort((a,b)=>a.tp-b.tp);
   for(let k=0;k<B.length;k++)for(let i=0;i<B.length-1;i++){const a=B[i],b=B[i+1];const ov=Math.min(a.b,b.b)-Math.max(a.tp,b.tp);if(ov>0.4*Math.min(a.b-a.tp,b.b-b.tp)&&b.l<a.l){B[i]=b;B[i+1]=a;}}
   return B.map(b=>b.ls.map(x=>x.t).join('\n')).join('\n§BLK\n');
