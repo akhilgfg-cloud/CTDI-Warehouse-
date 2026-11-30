@@ -436,7 +436,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun linesJson(text: Text, uw: Int, uh: Int, off: Int): String {
         val arr = JSONArray()
-        for (block in text.textBlocks) {
+        // keep the reader's own text blocks (sender, recipient, ...) so side-by-side blocks never get mixed
+        for ((bi, block) in text.textBlocks.withIndex()) {
             for (line in block.lines) {
                 val cp = line.cornerPoints ?: continue
                 if (cp.size < 4) continue
@@ -450,7 +451,7 @@ class MainActivity : AppCompatActivity() {
                 cx /= cp.size; cy /= cp.size
                 val up = toUpright(cx, cy, off, uw, uh)
                 arr.put(
-                    JSONObject().put("t", line.text).put("c", line.confidence.toDouble())
+                    JSONObject().put("t", line.text).put("c", line.confidence.toDouble()).put("bk", bi)
                         .put("p", pts).put("ux", up.first).put("uy", up.second)
                 )
             }

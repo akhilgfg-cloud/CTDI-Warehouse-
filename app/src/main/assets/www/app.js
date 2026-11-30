@@ -81,7 +81,7 @@ const who = p => p.person || p.company || 'Unknown';
 const personKey = p => pkey(who(p));
 const pname = k => (DB.people[k] && DB.people[k].name) || tc(k);
 const pemail = k => (DB.people[k] && DB.people[k].email) || '';
-const pieceTxt = p => p.piece ? 'Piece ' + p.piece + (p.of ? ' of ' + p.of : '') : '1 box';
+const pieceTxt = p => p.piece ? 'Piece ' + p.piece + (p.of ? ' of ' + p.of : '') : p.of > 1 ? '1 of ' + p.of + ' boxes' : '1 box';
 const shipKey = p => p.tracking ? 'T|' + p.tracking : 'X|' + p.id;
 const dupKey = p => p.tracking ? 'T|' + p.tracking + '|' + (p.piece || 1) : 'N|' + p.setId + '|' + personKey(p) + '|' + (p.piece || 0);
 const curSet = () => DB.sets.find(s => s.id === DB.cur && s.status === 'open') || null;
@@ -202,7 +202,7 @@ function onFrame(frame, ms) {
   const m = c.m;
   let go = false;
   const sure = conf >= 0.8 && !!m.toAddress;                                                  // a clear, confident read logs on the first frame
-  if (m.tracking && m.person && m.piece && (sure || c.hits >= 2)) go = true;
+  if (m.tracking && m.person && (m.piece || m.of) && (sure || c.hits >= 2)) go = true;
   // a box with no piece number is only logged from video on phones that can't take stills; otherwise the sharp photo decides
   else if (!CAM.canCapture && m.tracking && m.person && !m.piece && !shipMulti && c.hits >= (sure ? 2 : 3)) go = true;
   if (go) {
@@ -233,7 +233,7 @@ function onStill(frame) {
     buzz(); showDup(ex); CAM.pauseUntil = now + 1200; return; }
   if (!f.tracking && !f.toAddress) { lastCand = { m: f, t: now, hits: 1 }; CAM.status = 'Needs review — no tracking number read'; updateCam(); return; }
   const multiKnown = f.tracking && DB.pieces.some(p => p.tracking === f.tracking && (p.of || 0) > 1);
-  if (!f.piece && (multiKnown || /\b(PIECES?|PCS?|PKG|COLIS)\b|\b\d{1,3}\s*(OF|0F|DE)\s*\d{1,3}\b/i.test(text))) { lastCand = { m: f, t: now, hits: 1 }; CAM.status = 'Piece number not clear — press again or tap Review'; updateCam(); return; }
+  if (!f.piece && !f.of && (multiKnown || /\b\d{1,3}\s*(OF|0F)\s*\d{1,3}\b/i.test(text))) { lastCand = { m: f, t: now, hits: 1 }; CAM.status = 'Piece number not clear — press again or tap Review'; updateCam(); return; }
   pend.clear(); lastCand = null;
   const p = commit(f, 'camera');
   if (p) { lastLogged = { k: dupKey(p), t: now }; CAM.pauseUntil = now + 1500; CAM.lastCap = now + 1500; }

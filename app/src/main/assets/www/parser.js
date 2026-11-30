@@ -14,18 +14,20 @@ const CITYPROV=new RegExp("^[A-Z][A-Z .'\\-]{2,}[ ,]+(?:"+PROVS.join('|')+")(?:[
 const PROVCOMMA=new RegExp(',\\s*(?=(?:'+PROVS.join('|')+')\\b)','g');
 const PHONE=/(?:\+?1[ .\-]?)?(?:\(\d{3}\) ?|\b\d{3}[ .\-]?)\d{3}[ .\-]?\d{4}\b/;
 const STREET=/^(?:(?:UNIT|SUITE|STE|APT|#)\s*\w+[ ,\-]+)?\d{1,6}[A-Z]?(?:-\d{1,5})?\s+\S|^(?:P\.?\s?O\.?\s*BOX|RR\s*\d)/;
+const SUFFIX=/\b(?:ST|STREET|RD|ROAD|AVE?|AVENUE|BLVD|BOULEVARD|DR|DRIVE|PL|PLACE|CRES|CRESCENT|CRT|CT|COURT|WAY|LANE|LN|HWY|HIGHWAY|PKWY|PARKWAY|SUITE|STE|UNIT|TERR|TERRACE|CIR|CIRCLE|SQ|SQUARE|LINE|SIDEROAD|CONC|TRAIL|TRL|GATE|GROVE|PARK|ROW|SERVICE|E|W|N|S|NE|NW|SE|SW|BOX)\b/;
 const CO=/\b(?:INC|LTD|LLC|LLP|CORP|CORPORATION|COMPANY|CO|COMMUNICATIONS|GROUP|SERVICES?|SOLUTIONS|TECHNOLOGIES|TECHNOLOGY|TECH|SYSTEMS|LIMITED|ENTERPRISES?|INDUSTRIES|SUPPLY|SUPPLIES|DISTRIBUTION|DISTRIBUTORS|LOGISTICS|WAREHOUSE|INTERNATIONAL|INTL|MANUFACTURING|MFG|HOLDINGS|PARTNERS|ASSOCIATES|LABS?|STORE|SHOP|MARKET|FOODS?|BANK|UNIVERSITY|COLLEGE|SCHOOL|HOSPITAL|CLINIC|CENTRE|CENTER|DEPT|DEPARTMENT|RECEIVING|SHIPPING|BASKET|ELECTRIC|ELECTRONICS|MEDICAL|DESIGN|STUDIO|MEDIA|NETWORKS?|WIRELESS|MOTORS|AUTO|PARTS|OFFICE|PRODUCTS|SALES|TRADING|IMPORTS?|EXPORTS?|FARMS?|BAKERY|PHARMA|PHARMACY|HARDWARE|PRINTING|ENGINEERING|CONSULTING|AGENCY|STORES|OUTFITTERS|CO-OP|COOP|WHOLESALE|RETAIL|PACKAGING|AMAZON)\b|&|\.COM|\.CA\b|\(/;
 const PERSON=/^[A-Z][A-Z'.\-]*(?: [A-Z][A-Z'.\-]*){1,3}$/;
 // "TO / A:" and "FROM / DE:" are the bilingual Canadian forms (accents are stripped in norm)
 const BI='(?:\\s*\\/\\s*(?:A|DE|DESTINATAIRE|EXPEDITEUR))?';
 const TO_RE=new RegExp('^(?:SHIP\\s*T[O0]|DELIVER(?:Y)?\\s*T[O0]|CONSIGNEE|RECIPIENT|T[O0])'+BI+'(?:\\s*[:;.\\-]+\\s*|\\s+|$)');
-const FROM_RE=new RegExp('^(?:SHIP\\s*FR[O0]M|SHIPPER|SENDER|RETURN\\s*(?:T[O0]|ADDRESS)|FR[O0]M)'+BI+'(?:\\s*[:;.\\-]+\\s*|\\s+|$)');
+const FROM_RE=new RegExp('^(?:SHIP\\s*FR[O0]M|SHIPPER|SENDER|RETURN\\s*(?:T[O0]|ADDRESS)|FR[O0]M|R[O0]M(?=\\s*\\/\\s*DE))'+BI+'(?:\\s*[:;.\\-]+\\s*|\\s+|$)');
 const STOP=/^(?:PIECES?|PCS?|PCE|PKG|SHIPMENT|SHIP\s*DATE|SHIP\s*VIA|TRACKING|TRK|TRACK|WEIGHT|POIDS|WGT|WT|REF(?:ERENCE)?|DATE|SERVICE|ACC(?:OUN)?T|INVOICE|DIMS?|BILL|WAY\s*BILL|LOAD|CARRIER|ORDER|AWB|WAYBILL|PIN|ROUTE|DEPOT|GROUND|EXPRESS|PRIORITY|PACKING|CANPAR|UPS|FEDEX|FED EX|PUROLATOR|DHL|INTELCOM|CANADA POST|POSTES CANADA|EXPEDITED)\b/;
 const PIECE_RE=/\b(?:PIECES?|PCE|PCS?|PKG|PACKAGE|BOX|PARCEL|COLIS|CTN|CARTON)\s*(?:NO\.?|#)?\s*[:.]?\s*(\d{1,3})\s*(?:OF|0F|DE|\/|-|OUT OF)\s*(\d{1,3})\b/;
 const SIDE=/^(?:SHIP\s*DATE|DATE|WEIGHT|POIDS|WGT|WT|REF(?:ERENCE)?|SERVICE|ACC(?:OUN)?T|INVOICE|DIMS?|ROUTE|DEPOT|GROUND|EXPRESS|PRIORITY)\b/;
 const PIECE2=/\b(\d{1,3})\s*(?:OF|0F)\s*(\d{1,3})\b/;
 const COLHEAD=/\b(SHIP\s*FR[O0]M|SHIP\s*T[O0]|FR[O0]M|T[O0]|SHIPPER|CONSIGNEE|SOLD\s*TO|BILL\s*TO)\b\s*[:/]/;
 
+const BLK=/^§BLK$/;
 const norm=s=>String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase().replace(/[|`~_={}\[\]<>«»“”"‘’]+/g,' ').replace(/[–—]/g,'-').replace(/\s+/g,' ').trim();
 const hasEnd=s=>POSTAL.test(s)||ZIP.test(s)||CITYPROV.test(s);
 function isIdLine(s){const c=s.replace(/[\s\-]/g,'');if(!/^\d+$/.test(c))return /^(?:1Z[0-9A-Z]{16}|TBA\d{9,13}|[A-Z]{2}\d{9}CA)$/.test(c);return c.length>=11||(c.length>=8&&!PHONE.test(s));}
@@ -128,6 +130,7 @@ function grabBlock(L,start,first){
   if(first){out.push(first);if(hasEnd(first))got=true;}
   for(let i=start;i<L.length&&out.length<8;i++){
     const s=L[i];
+    if(BLK.test(s)){if(got&&out.length>=2)break;continue;}
     if(SIDE.test(s)&&!got)continue;
     if(TO_RE.test(s)||FROM_RE.test(s)||STOP.test(s)||isIdLine(s)||PIECE_RE.test(s))break;
     if(got){if(POSTALONLY.test(s)||PHONE.test(s)||COUNTRY.test(s)){out.push(s);end=i;continue;}break;}
@@ -137,10 +140,13 @@ function grabBlock(L,start,first){
 }
 function backBlock(L,pi){
   let st=pi;
-  for(let i=pi-1;i>=0&&pi-i<=5;i--){const s=L[i];if(TO_RE.test(s)||FROM_RE.test(s)||STOP.test(s)||isIdLine(s)||hasEnd(s)||PIECE_RE.test(s)||dateIn(s))break;st=i;}
+  let crossed=0;
+  for(let i=pi-1;i>=0&&pi-i<=6+crossed;i--){const s=L[i];
+    if(BLK.test(s)){const got=L.slice(i+1,pi+1).filter(x=>!BLK.test(x));const si=got.findIndex(x=>STREET.test(x));if(si>0)break;crossed++;continue;}
+    if(TO_RE.test(s)||FROM_RE.test(s)||STOP.test(s)||isIdLine(s)||hasEnd(s)||PIECE_RE.test(s)||dateIn(s))break;st=i;}
   let end=pi;
   while(end+1<L.length&&(POSTALONLY.test(L[end+1])||COUNTRY.test(L[end+1])||(PHONE.test(L[end+1])&&!isIdLine(L[end+1])))&&!STOP.test(L[end+1]))end++;
-  return {lines:L.slice(st,end+1),start:st,end};
+  return {lines:L.slice(st,end+1).filter(x=>!BLK.test(x)),start:st,end};
 }
 function parseBlock(lines){
   const r={person:'',company:'',address:'',phone:''};
@@ -159,7 +165,7 @@ function parseBlock(lines){
   if(pi>=0)while(pi+1<L.length&&(POSTALONLY.test(L[pi+1])||COUNTRY.test(L[pi+1])))pi++;
   const firstEnd=pi>=0?L.findIndex(s=>hasEnd(s)||POSTALONLY.test(s)):-1;
   const lim=firstEnd>=0?firstEnd:L.length;
-  let si=-1;for(let i=0;i<lim;i++){if(STREET.test(L[i])){si=i;break;}}
+  let si=-1;for(let i=0;i<lim;i++){if(STREET.test(L[i])&&(SUFFIX.test(L[i])||!L.slice(i+1,lim).some(x=>STREET.test(x)))){si=i;break;}}
   let names,addr;
   if(pi>=0){if(si<0)si=firstEnd>=2?firstEnd-1:firstEnd;names=L.slice(0,si);addr=L.slice(si,pi+1);}
   else if(si>=0){names=L.slice(0,si);addr=L.slice(si);}
@@ -174,7 +180,8 @@ function parseBlock(lines){
     if(!s||s===r.person||s===r.company)continue;
     // mail-stop / desk code in front of a name: "S006 DONALD TIRKEY" -> person "DONALD TIRKEY"
     const code=s.match(/^[A-Z]{0,3}\d{1,5}[A-Z]?\s+(.+)$/);
-    if(code&&PERSON.test(code[1])&&!CO.test(code[1])&&!STREET.test(s)){if(!r.person){r.person=code[1];continue;}}
+    if(code&&STREET.test(s)&&SUFFIX.test(s))code.length=0;
+    if(code&&code[1]&&PERSON.test(code[1])&&!CO.test(code[1])){if(!r.person){r.person=code[1];continue;}}
     if(force&&!r.person){r.person=s;continue;}
     if(CO.test(s)||/\d/.test(s)){if(!r.company)r.company=s;else if(!r.person&&PERSON.test(s)&&!CO.test(s))r.person=s;else if(!r._c2){r.company+=' '+s;r._c2=1;}continue;}
     if(PERSON.test(s)&&!r.person){r.person=s;continue;}
@@ -215,6 +222,15 @@ function parse(text,conf){
 /* Rebuild a page of text from the camera's lines (each with a box), keeping columns:
    lines on the same row are joined left to right, padded with spaces by their x position,
    so side-by-side blocks like "Ship From:   Ship To:" can be split into columns. */
+/* Text block by block, in reading order (top to bottom, left before right when side by side),
+   with a block marker between blocks so the sender and recipient blocks are never interleaved. */
+function byBlocks(L){
+  const m=new Map();L.forEach(x=>{if(!m.has(x.bk))m.set(x.bk,[]);m.get(x.bk).push(x);});
+  const B=[...m.values()].map(ls=>{ls.sort((a,b)=>(a.tp+a.b)/2-(b.tp+b.b)/2||a.l-b.l);return {ls,l:Math.min(...ls.map(x=>x.l)),tp:Math.min(...ls.map(x=>x.tp)),b:Math.max(...ls.map(x=>x.b))};});
+  B.sort((a,b)=>a.tp-b.tp);
+  for(let k=0;k<B.length;k++)for(let i=0;i<B.length-1;i++){const a=B[i],b=B[i+1];const ov=Math.min(a.b,b.b)-Math.max(a.tp,b.tp);if(ov>0.4*Math.min(a.b-a.tp,b.b-b.tp)&&b.l<a.l){B[i]=b;B[i+1]=a;}}
+  return B.map(b=>b.ls.map(x=>x.t).join('\n')).join('\n§BLK\n');
+}
 function layout(frame){
   let L=((frame&&frame.lines)||[]).filter(x=>x&&x.t&&String(x.t).trim());
   if(!L.length)return '';
@@ -224,7 +240,8 @@ function layout(frame){
       return {t:String(x.t).trim(),len:Math.max(1,len),h,a:Math.atan2(p[3]-p[1],p[2]-p[0]),cx:(p[0]+p[2]+p[4]+p[6])/4,cy:(p[1]+p[3]+p[5]+p[7])/4};});
     const ang=g.filter(q=>q.len>q.h*1.5).map(q=>q.a).sort((a,b)=>a-b);const th=ang.length?ang[ang.length>>1]:0;
     const c=Math.cos(-th),sn=Math.sin(-th);
-    L=g.map(q=>{const rx=q.cx*c-q.cy*sn,ry=q.cx*sn+q.cy*c;return {t:q.t,l:rx-q.len/2,r:rx+q.len/2,tp:ry-q.h/2,b:ry+q.h/2};});
+    L=g.map((q,i)=>{const rx=q.cx*c-q.cy*sn,ry=q.cx*sn+q.cy*c;return {t:q.t,l:rx-q.len/2,r:rx+q.len/2,tp:ry-q.h/2,b:ry+q.h/2,bk:L[i].bk};});
+    if(L.every(x=>x.bk!=null))return byBlocks(L);
   }else L=L.map(x=>({t:String(x.t).trim(),l:+x.l,tp:+x.tp,r:+x.r,b:+x.b}));
   L.forEach(x=>{x.h=Math.max(1,x.b-x.tp);x.cy=(x.tp+x.b)/2;});
   const cws=L.map(x=>(x.r-x.l)/Math.max(1,x.t.length)).sort((a,b)=>a-b);
