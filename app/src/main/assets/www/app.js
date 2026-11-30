@@ -98,6 +98,12 @@ function findDup(f, setId, exceptId) { const k = dupKey(Object.assign({}, f, { s
 function trkLabel(raw, trk) { const u = String(raw || '').toUpperCase(); if (/WAY ?BILL/.test(u)) return 'Way Bill'; if (/\bPIN\b/.test(u)) return 'PIN'; if (/SHIPMENT/.test(u)) return 'Shipment'; if (/^1Z/.test(trk || '')) return 'Tracking'; return 'Tracking'; }
 /* a lone sender line is treated as the sender company */
 function fromParse(f) {
+  const o = fromParse0(f);
+  const fromTxt = (o.fromName + ' ' + o.fromCompany + ' ' + o.fromAddress).toUpperCase(), street = (o.toAddress.split(',')[0] || '').toUpperCase();
+  if ((o.person && fromTxt.includes(o.person.toUpperCase())) || (street.length > 6 && fromTxt.includes(street))) { o.fromName = ''; o.fromCompany = ''; o.fromAddress = ''; o.fromPhone = ''; }
+  return o;
+}
+function fromParse0(f) {
   return { courier: f.courier || '', tracking: f.tracking || '', trkLabel: trkLabel(f.raw, f.tracking), piece: f.piece || null, of: f.of || null,
     person: tc(f.toPerson), company: code(f.toCompany), toAddress: tcAddr(f.toAddress), toPhone: f.toPhone || '',
     fromName: f.fromCompany ? tc(f.fromName) : '', fromCompany: code(f.fromCompany || f.fromName), fromAddress: tcAddr(f.fromAddress), fromPhone: f.fromPhone || '',
@@ -156,12 +162,22 @@ function needsReview(f, source) {
 /* ---------------- live scanning ---------------- */
 const pend = new Map(); let lastCand = null, lastLogged = null; const dupQuiet = {};
 function mergeF(a, b) { const o = Object.assign({}, b, a); for (const k of Object.keys(o)) if (o[k] == null && b[k] != null) o[k] = b[k]; for (const k of Object.keys(b)) { const v = b[k]; if (v !== '' && v != null && (o[k] === '' || o[k] == null)) o[k] = v; } o.raw = b.raw || a.raw; return o; }
+function cropToView(frame) {
+  const v = document.querySelector('#cam .view'); const L = (frame && frame.lines) || [];
+  if (!v || !frame.w || !frame.h || !L.length || L[0].ux == null) return frame;
+  const r = v.getBoundingClientRect(), W = window.innerWidth, H = window.innerHeight, s = Math.max(W / frame.w, H / frame.h);
+  const mx = r.width * 0.04, my = r.height * 0.04;
+  const keep = L.filter(x => { const sx = (x.ux - frame.w / 2) * s + W / 2, sy = (x.uy - frame.h / 2) * s + H / 2; return sx >= r.left - mx && sx <= r.right + mx && sy >= r.top - my && sy <= r.bottom + my; });
+  return keep.length >= 3 ? Object.assign({}, frame, { lines: keep }) : frame;
+}
+const meanConf = frame => { const L = (frame && frame.lines) || []; const c = L.filter(x => typeof x.c === 'number'); return c.length ? c.reduce((a, x) => a + x.c, 0) / c.length : 0; };
 function onFrame(frame, ms) {
   if (!CAM.open || !CAM.started) return;
   CAM.frames++; CAM.ms = ms || 0;
   const now = Date.now();
   if (now < CAM.pauseUntil) return;
-  const text = RX.layout(frame);
+  frame = cropToView(frame);
+  const text = RX.layout(frame), conf = meanConf(frame);
   const r = RX.parse(text, 0); r.raw = text;
   const f = fromParse(r);
   CAM.last = f;
@@ -183,8 +199,9 @@ function onFrame(frame, ms) {
   c.hits++; c.t = now; c.m = mergeF(c.m, f); lastCand = c;
   const m = c.m;
   let go = false;
-  if (m.tracking && m.person && m.piece && c.hits >= 2) go = true;                          // a second matching read confirms it
-  else if (m.tracking && m.person && !m.piece && !shipMulti && c.hits >= 3) go = true;      // single box with no piece count
+  const sure = conf >= 0.8 && !!m.toAddress;                                                  // a clear, confident read logs on the first frame
+  if (m.tracking && m.person && m.piece && (sure || c.hits >= 2)) go = true;
+  else if (m.tracking && m.person && !m.piece && !shipMulti && c.hits >= (sure ? 2 : 3)) go = true;   // single box with no piece count
   if (go) {
     pend.delete(key); lastCand = null;
     const p = commit(m, 'camera');
@@ -198,10 +215,10 @@ function onFrame(frame, ms) {
 function camResult(kind, p) { CAM.result = { kind, name: who(p), sub: kind === 'ok' ? pieceTxt(p) + (p.courier ? ' · ' + p.courier : '') : pieceTxt(p) + ' · logged at ' + fmtTime(p.receivedAt) }; clearTimeout(CAM.resT); CAM.resT = setTimeout(() => { CAM.result = null; updateCam(); }, 1800); updateCam(); }
 function openCamera() {
   CAM.open = true; CAM.started = false; CAM.error = null; CAM.result = null; CAM.frames = 0; CAM.last = null; CAM.status = 'Starting camera…'; CAM.torch = false; pend.clear(); lastCand = null;
-  UI.drawer = false; UI.sheet = null; document.documentElement.classList.add('cam'); renderCam();
+  UI.drawer = false; UI.sheet = null; document.documentElement.classList.add('cam'); N && N.setChrome && N.setChrome('#111214', false); renderCam();
   if (N) N.startCamera(); else { CAM.error = 'nocam'; renderCam(); }
 }
-function closeCamera() { CAM.open = false; CAM.started = false; CAM.pausedBySystem = false; if (N) N.stopCamera(); document.documentElement.classList.remove('cam'); $('#cam').hidden = true; render(); }
+function closeCamera() { CAM.open = false; CAM.started = false; CAM.pausedBySystem = false; if (N) { N.stopCamera(); N.setChrome && N.setChrome('#F5F4F0', true); } document.documentElement.classList.remove('cam'); $('#cam').hidden = true; render(); }
 
 /* bridge callbacks from the Android side */
 window.RXN = {
@@ -285,7 +302,7 @@ function groupsHtml(list, mailDayK) {
     const sh = {}; ps.forEach(p => { (sh[shipKey(p)] = sh[shipKey(p)] || []).push(p); });
     const lastK = dk(Math.max(...ps.map(p => p.receivedAt)));
     return `<div class="card" style="overflow:hidden"><div class="row" style="padding:14px">${avatar(pname(k), 46)}<span class="grow"><span class="row" style="gap:8px"><span class="h3 ell">${esc(pname(k))}</span><span class="badge">${ps.length}</span></span><span class="sub ell" style="display:block">${esc(comp ? comp.company : 'No company on label')}</span></span>
-      <button class="btn sm" style="border:0;background:${email ? '#DDF4F2' : '#15161A'};color:${email ? '#0B6B66' : '#fff'}" data-a="mail" data-x="${esc(k)}" data-y="${mailDayK || lastK}">${ic(email ? 'mail' : 'plus', 18)}${email ? 'Email' : 'Add email'}</button></div>
+      <button class="btn sm" style="border:0;background:#DDF4F2;color:#0B6B66" data-a="mail" data-x="${esc(k)}" data-y="${mailDayK || lastK}">${ic('mail', 18)}Email</button></div>
       ${Object.keys(sh).map(s => { const l = sh[s].sort((a, b) => (a.piece || 0) - (b.piece || 0)), a = l[0], mo = missingOf(a.tracking);
         return `<div class="ship"><div class="row" style="gap:8px">${cchip(a.courier)}<span class="m ell" style="font-size:13px;font-weight:600">${esc(a.tracking || 'no tracking')}</span></div>
         <div class="sub" style="margin-top:5px">${mo.of > 1 ? l.length + ' of ' + mo.of + ' here' + (mo.miss.length ? ' · <span style="color:#B42318">missing ' + rangeTxt(mo.miss) + '</span>' : ' · complete') : plural(l.length, 'box', 'boxes')}${a.fromCompany || a.fromName ? ' · from ' + esc(a.fromCompany || a.fromName) : ''}</div>
@@ -345,7 +362,7 @@ function pplBody() {
   return `<div style="display:flex;flex-direction:column;gap:10px">` + list.map(x => `<div class="card pad" style="padding:14px;display:flex;flex-direction:column;gap:12px">
     <div class="row">${avatar(x.name, 46)}<span class="grow"><b class="ell" style="display:block;font-size:17px">${esc(x.name)}</b><span class="sub ell" style="display:block">${esc(x.company || 'No company on file')}</span></span><span style="text-align:right"><b class="m" style="display:block;font-size:24px;line-height:1">${x.n}</b><span class="sub" style="font-size:11.5px">all-time</span></span></div>
     <div class="row" style="gap:8px">${x.email ? `<button class="btn sm soft grow m" style="justify-content:flex-start;color:#0B6B66;font-size:12.5px;font-weight:600;border:1px solid #E1DFD8" data-a="editPerson" data-x="${esc(x.k)}"><span class="ell">${esc(x.email)}</span></button>${x.n ? `<button class="btn sm" style="border:0;background:#DDF4F2;color:#0B6B66" data-a="mail" data-x="${esc(x.k)}">${ic('mail', 18)}Email</button>` : ''}`
-      : `<span class="grow" style="height:42px;border-radius:13px;background:#FCE3EC;color:#9F1F4D;padding:0 12px;display:flex;align-items:center;font-size:13.5px;font-weight:800">No email on file</span><button class="btn sm dark" data-a="editPerson" data-x="${esc(x.k)}">Add email</button>`}</div></div>`).join('') + '</div>';
+      : `<button class="btn sm grow" style="border:0;background:#FCE3EC;color:#9F1F4D;justify-content:flex-start" data-a="editPerson" data-x="${esc(x.k)}">No email on file · Add</button>${x.n ? `<button class="btn sm" style="border:0;background:#DDF4F2;color:#0B6B66" data-a="mail" data-x="${esc(x.k)}">${ic('mail', 18)}Email</button>` : ''}`}</div></div>`).join('') + '</div>';
 }
 
 /* ---------- box details ---------- */
@@ -363,7 +380,7 @@ function pBox(pg) {
       ${mo.of > 1 ? `<div class="dots" style="margin-top:10px">${Array.from({ length: mo.of }, (_, i) => { const n = i + 1; return got.has(n) ? `<span style="background:${n === p.piece ? c[2] : c[0]};color:${n === p.piece ? '#fff' : c[1]}">${n}</span>` : `<span class="miss">${n}</span>`; }).join('')}</div>` : ''}</div>
     ${p.flags && p.flags.length ? `<div class="alert pink" style="margin-top:14px">${ic('alert', 18, '#9F1F4D')}<span>${p.flags.map(esc).join('<br>')}</span></div>` : ''}</div>
     <div class="card" style="padding:4px 16px;border-radius:24px">${rows.map(r => `<div class="kv"><span class="tile" style="width:38px;height:38px;border-radius:12px;background:${r[4]}">${ic(r[3], 19, r[5])}</span><span class="grow"><span class="k" style="display:block">${r[0]}</span><span class="v" style="display:block">${esc(r[1])}</span>${r[2] ? `<span class="v2" style="display:block">${esc(r[2])}</span>` : ''}</span></div>`).join('')}</div>
-    <button class="btn pri" data-a="mail" data-x="${esc(k)}" data-y="${dk(p.receivedAt)}">${ic('mail', 20, '#fff')}${email ? 'Email ' + esc(who(p).split(' ')[0]) : 'Add email for ' + esc(who(p).split(' ')[0])}</button>
+    <button class="btn pri" data-a="mail" data-x="${esc(k)}" data-y="${dk(p.receivedAt)}">${ic('mail', 20, '#fff')}Email ${esc(who(p).split(' ')[0])}</button>
     <div class="grid2"><button class="btn" data-a="editBox" data-x="${p.id}">${ic('edit', 19)}Edit</button><button class="btn danger" data-a="delBox" data-x="${p.id}">${ic('trash', 19, '#9F1F4D')}Delete</button></div>
     ${p.raw ? `<details style="font-size:13px"><summary class="sub" style="min-height:40px;display:flex;align-items:center">Text the scanner read</summary><pre class="m" style="white-space:pre-wrap;font-size:11.5px;background:#fff;border:1px solid #E6E4DE;border-radius:12px;padding:10px;max-height:240px;overflow:auto;user-select:text">${esc(p.raw)}</pre></details>` : ''}</div>`;
 }
@@ -388,7 +405,9 @@ function pEmail(pg) {
       <button class="pill" style="border-style:dashed;width:44px;justify-content:center" data-a="newTpl" aria-label="New template">${ic('plus', 20)}</button></div>
     <div class="card pad" style="padding:18px"><div class="mailbody">${esc(body)}</div><button class="btn sm soft" style="margin-top:12px" data-a="editTpl" data-x="${tp.id}">${ic('edit', 16)}Edit this template</button></div>
     <div class="row" style="gap:8px;flex-wrap:wrap"><span class="chip" style="height:30px;background:#E4EBFF;color:#1D48C8">${plural(list.length, 'box', 'boxes')}</span><span class="chip" style="height:30px;background:#EDECE6;color:#45443F">${pg.setId ? 'This delivery' : dayLabel(pg.day)}</span></div>
-    ${email ? `<button class="btn pri" data-a="sendMail">${ic('mail', 22, '#fff')}Open in Outlook</button><div class="sub" style="text-align:center">Outlook opens with this filled in. Nothing is sent until you tap Send there.</div>` : `<button class="btn pri" style="background:#15161A;border-color:#15161A" data-a="editPerson" data-x="${esc(k)}">Add email</button>`}</div>`;
+    <button class="btn pri" data-a="sendMail">${ic('mail', 22, '#fff')}Send email</button>
+    <div class="sub" style="text-align:center;line-height:1.45">${email ? 'Outlook opens with everything filled in. Tap Send there.' : 'Outlook opens with the subject and message filled in — type ' + esc(pname(k).split(' ')[0]) + '’s address there.'}</div>
+    ${email ? '' : `<button class="btn sm soft" style="align-self:center" data-a="editPerson" data-x="${esc(k)}">${ic('plus', 16)}Save ${esc(pname(k).split(' ')[0])}’s email for next time</button>`}</div>`;
 }
 
 /* ---------- templates ---------- */
@@ -437,7 +456,7 @@ function pSet(pg) {
     ${open ? `<div class="row" style="gap:10px;margin-top:16px;padding:10px 12px;border-radius:16px;background:#F7F6F2"><b class="grow" style="font-size:14px">Expected total boxes</b><button class="ib" style="width:44px;height:44px;border-radius:13px;font-size:22px" data-a="exp" data-x="-1" aria-label="One fewer">−</button><b class="m" style="width:40px;text-align:center;font-size:20px">${s.expected || '—'}</b><button class="ib" style="width:44px;height:44px;border-radius:13px;font-size:22px" data-a="exp" data-x="1" aria-label="One more">+</button></div>
       <button class="btn pri wide" style="margin-top:12px" data-a="finish">Finish delivery</button>` : `<div class="grid2" style="margin-top:14px"><button class="btn" data-a="showSignoff" data-x="${s.id}">Show sign-off</button><button class="btn" data-a="reopen" data-x="${s.id}">Reopen</button></div>`}</div>
     ${n ? `<div class="h3" style="margin:6px 2px 0">By courier</div><div class="card" style="padding:6px 16px">${splitOf(ps).map(c => `<div style="padding:10px 0"><div class="row" style="justify-content:space-between;font-weight:800;font-size:15px"><span>${esc(c.name)}</span><span class="m">${c.n}</span></div><div style="height:10px;border-radius:5px;background:#EFEDE8;margin-top:7px;overflow:hidden"><i style="display:block;height:100%;width:${c.w}%;background:${coC(c.name)[2]};border-radius:5px"></i></div></div>`).join('')}</div>
-    <div class="h3" style="margin:6px 2px 0">By person</div><div class="card list" style="overflow:hidden">${Object.keys(pm).sort((a, b) => pm[b] - pm[a]).map(k => `<div class="li" style="min-height:62px">${avatar(pname(k), 40)}<b class="grow ell" style="font-size:15.5px">${esc(pname(k))}</b><b class="m" style="font-size:17px">${pm[k]}</b><button class="btn sm" style="border:0;background:${pemail(k) ? '#DDF4F2' : '#15161A'};color:${pemail(k) ? '#0B6B66' : '#fff'}" data-a="mail" data-x="${esc(k)}" data-set="${s.id}">${pemail(k) ? 'Email' : 'Add email'}</button></div>`).join('')}</div>` : ''}
+    <div class="h3" style="margin:6px 2px 0">By person</div><div class="card list" style="overflow:hidden">${Object.keys(pm).sort((a, b) => pm[b] - pm[a]).map(k => `<div class="li" style="min-height:62px">${avatar(pname(k), 40)}<b class="grow ell" style="font-size:15.5px">${esc(pname(k))}</b><b class="m" style="font-size:17px">${pm[k]}</b><button class="btn sm" style="border:0;background:#DDF4F2;color:#0B6B66" data-a="mail" data-x="${esc(k)}" data-set="${s.id}">Email</button></div>`).join('')}</div>` : ''}
     ${trks.length ? `<div class="h3" style="margin:6px 2px 0">Multi-piece shipments</div>${trks.map(x => { const c = coC(x.a.courier), got = new Set(DB.pieces.filter(p => p.tracking === x.t).map(p => p.piece));
       return `<div class="card pad" style="padding:14px"><div class="row" style="justify-content:space-between"><b style="font-size:15.5px">${esc(who(x.a))}</b><b style="font-size:13px;color:${x.m.miss.length ? '#B42318' : '#146E3F'}">${x.m.miss.length ? 'Missing ' + rangeTxt(x.m.miss) : 'Complete'}</b></div><div class="m sub" style="margin-top:2px">${esc((x.a.courier ? x.a.courier + ' · ' : '') + x.t)}</div>
       <div class="dots" style="margin-top:10px">${Array.from({ length: x.m.of }, (_, i) => got.has(i + 1) ? `<span style="background:${c[0]};color:${c[1]}">${i + 1}</span>` : `<span class="miss">${i + 1}</span>`).join('')}</div></div>`; }).join('')}` : ''}</div>`;
@@ -545,7 +564,7 @@ function renderCam() {
   el.innerHTML = `<div class="ctop"><button class="cib" data-a="camClose" aria-label="Close camera">${ic('x', 22, '#fff', 2.4)}</button>
     <div class="grow" style="text-align:center"><b style="display:block;font-size:15px">${s ? 'Delivery ' + s.n + (n ? ' · ' + esc(setCourier(s)) : '') : 'Scanning'}</b><span style="font-size:12.5px;font-weight:600;color:#B9B8B1">${s ? plural(n, 'box', 'boxes') + (s.expected ? ' of ' + s.expected : '') : 'A delivery starts with the first box'}</span></div>
     <button class="cib" data-a="sound" aria-label="Sound">${ic(DB.sound ? 'sOn' : 'sOff', 22, DB.sound ? '#fff' : '#77766F')}</button></div>
-    <div class="view ${CAM.started ? '' : 'nocam'}"><div class="corners"><i></i><i></i><i></i><i></i></div>${CAM.started ? '<div class="hint">Hold the phone upright · fill the frame with the label</div>' : ''}
+    <div class="view ${CAM.started ? '' : 'nocam'}"><div class="corners"><i></i><i></i><i></i><i></i></div>${CAM.started ? '<div class="hint">Any angle works · tap to focus</div>' : ''}
       ${msg ? `<div class="msg">${msg}</div>` : (!CAM.started ? '<div class="msg"><b style="font-size:16px">Starting camera…</b></div>' : '')}
       <div id="camRes"></div></div>
     <div class="cbot"><div class="st"><i id="camDot"></i><span id="camSt" class="grow"></span><span id="camMs" style="font-size:12px;color:#A9A8A1"></span><button class="cbtn" id="camRev" style="height:34px;padding:0 10px;font-size:12.5px" data-a="camReview" hidden>Review</button></div>
@@ -640,6 +659,7 @@ function render() {
   const pg = top();
   const sc = $('.scroll'); const viewKey = pg ? pg.name + (pg.id || pg.k || '') : UI.tab; const keep = sc && lastView === viewKey ? sc.scrollTop : 0;
   let body;
+  if (N && N.setChrome && !CAM.open) N.setChrome(pg && pg.name === 'signoff' ? '#F2551D' : '#F5F4F0', !(pg && pg.name === 'signoff'));
   if (pg && pg.name === 'signoff') {
     const s = setById(pg.id), n = s ? setPieces(s.id).length : 0;
     body = `<div class="signoff"><div class="grow" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center"><span style="min-height:40px;padding:6px 18px;border-radius:14px;background:#fff;color:#15161A;font-size:18px;font-weight:800;display:inline-flex;align-items:center;text-align:center">${esc(s ? (setCouriers(s).join(' · ') || 'Delivery') : '')}</span><div class="num">${n}</div><div style="font-size:28px;font-weight:800;letter-spacing:-.02em;margin-top:6px">${n === 1 ? 'box' : 'boxes'} received</div><div style="font-size:19px;font-weight:700;margin-top:14px">${s ? esc(fmtDT(s.finishedAt || Date.now())) : ''}</div></div><button class="btn wide" style="height:66px;border:0;font-size:20px;color:#15161A" data-a="signoffDone">Done</button></div>`;
@@ -734,6 +754,7 @@ const A = {
 };
 function endSet(status) { const s = curSet(); if (!s) return; s.status = status; s.finishedAt = Date.now(); DB.cur = null; save(); UI.sheet = null; UI.armed = {}; UI.pages = [{ name: 'signoff', id: s.id }]; render(); }
 
+document.addEventListener('click', e => { if (CAM.open && CAM.started && N && N.focus && e.target.closest('#cam .view') && !e.target.closest('button')) { N.focus(e.clientX / window.innerWidth, e.clientY / window.innerHeight); CAM.status = 'Focusing…'; updateCam(); } }, true);
 document.addEventListener('click', e => { const el = e.target.closest('[data-a]'); if (!el || el.disabled) return; const f = A[el.dataset.a]; if (f) { e.preventDefault(); f(el.dataset.x, el); } });
 document.addEventListener('input', e => { const k = e.target.dataset && e.target.dataset.in; if (!k) return;
   if (k === 'logQ') { UI.q = e.target.value; const b = $('#logBody'); if (b) b.innerHTML = logBody(); }

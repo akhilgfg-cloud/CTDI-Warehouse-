@@ -216,8 +216,16 @@ function parse(text,conf){
    lines on the same row are joined left to right, padded with spaces by their x position,
    so side-by-side blocks like "Ship From:   Ship To:" can be split into columns. */
 function layout(frame){
-  const L=((frame&&frame.lines)||[]).filter(x=>x&&x.t&&String(x.t).trim()).map(x=>({t:String(x.t).trim(),l:+x.l,tp:+x.tp,r:+x.r,b:+x.b}));
+  let L=((frame&&frame.lines)||[]).filter(x=>x&&x.t&&String(x.t).trim());
   if(!L.length)return '';
+  if(L[0].p&&L[0].p.length>=8){
+    // four corners per line: straighten the whole label by its median text angle first
+    const g=L.map(x=>{const p=x.p.map(Number);const len=Math.hypot(p[2]-p[0],p[3]-p[1]),h=Math.max(1,Math.hypot(p[6]-p[0],p[7]-p[1]));
+      return {t:String(x.t).trim(),len:Math.max(1,len),h,a:Math.atan2(p[3]-p[1],p[2]-p[0]),cx:(p[0]+p[2]+p[4]+p[6])/4,cy:(p[1]+p[3]+p[5]+p[7])/4};});
+    const ang=g.filter(q=>q.len>q.h*1.5).map(q=>q.a).sort((a,b)=>a-b);const th=ang.length?ang[ang.length>>1]:0;
+    const c=Math.cos(-th),sn=Math.sin(-th);
+    L=g.map(q=>{const rx=q.cx*c-q.cy*sn,ry=q.cx*sn+q.cy*c;return {t:q.t,l:rx-q.len/2,r:rx+q.len/2,tp:ry-q.h/2,b:ry+q.h/2};});
+  }else L=L.map(x=>({t:String(x.t).trim(),l:+x.l,tp:+x.tp,r:+x.r,b:+x.b}));
   L.forEach(x=>{x.h=Math.max(1,x.b-x.tp);x.cy=(x.tp+x.b)/2;});
   const cws=L.map(x=>(x.r-x.l)/Math.max(1,x.t.length)).sort((a,b)=>a-b);
   const cw=Math.max(2,cws[cws.length>>1]);

@@ -24,6 +24,9 @@ import android.provider.Settings
 import android.util.Base64
 import android.util.Size
 import android.view.View
+import android.view.WindowManager
+import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -34,6 +37,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
@@ -45,6 +50,10 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import java.util.concurrent.TimeUnit
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -67,6 +76,7 @@ import kotlin.math.sin
  */
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var root: FrameLayout
     private lateinit var web: WebView
     private lateinit var preview: PreviewView
     private lateinit var analysisExecutor: ExecutorService
@@ -76,6 +86,11 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var scanning = false
     @Volatile private var busy = false
+
+    // Reading direction search: labels can be held at any angle. If a frame finds little text,
+    // the next frame is read turned 90°/270°/180°, and the direction that reads best is kept.
+    private val offsets = intArrayOf(0, 90, 270, 180)
+    @Volatile private var offIdx = 0
     private var pageReady = false
 
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -97,7 +112,15 @@ class MainActivity : AppCompatActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         analysisExecutor = Executors.newSingleThreadExecutor()
 
-        val root = FrameLayout(this)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        root = FrameLayout(this)
+        root.setBackgroundColor(Color.parseColor("#F5F4F0"))
+        // keep the app clear of the status bar and navigation bar (Android 15 draws apps edge to edge)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(b.left, b.top, b.right, b.bottom)
+            insets
+        }
         preview = PreviewView(this).apply {
             // TextureView mode so the transparent web layer can sit on top of the camera picture
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -172,11 +195,18 @@ class MainActivity : AppCompatActivity() {
             try {
                 val provider = future.get()
                 cameraProvider = provider
-                val prev = Preview.Builder().build()
+                val prev = Preview.Builder()
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                            .build()
+                    )
+                    .build()
                 prev.setSurfaceProvider(preview.surfaceProvider)
                 val selector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
-                        ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                        ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
                     )
                     .build()
                 val analysis = ImageAnalysis.Builder()
@@ -188,6 +218,7 @@ class MainActivity : AppCompatActivity() {
                 val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, analysis)
                 camera = cam
                 scanning = true
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 js("RXN.onCameraStarted(${cam.cameraInfo.hasFlashUnit()})")
             } catch (e: Exception) {
                 preview.visibility = View.GONE
@@ -204,6 +235,7 @@ class MainActivity : AppCompatActivity() {
         }
         camera = null
         preview.visibility = View.GONE
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     @androidx.annotation.OptIn(markerClass = [ExperimentalGetImage::class])
@@ -216,11 +248,13 @@ class MainActivity : AppCompatActivity() {
         busy = true
         val t0 = SystemClock.elapsedRealtime()
         val rot = proxy.imageInfo.rotationDegrees
-        val w = if (rot % 180 == 0) proxy.width else proxy.height
-        val h = if (rot % 180 == 0) proxy.height else proxy.width
-        recognizer.process(InputImage.fromMediaImage(media, rot))
+        val uw = if (rot % 180 == 0) proxy.width else proxy.height
+        val uh = if (rot % 180 == 0) proxy.height else proxy.width
+        val off = offsets[offIdx]
+        recognizer.process(InputImage.fromMediaImage(media, (rot + off) % 360))
             .addOnSuccessListener { text ->
-                if (scanning) js("RXN.onText(${linesJson(text, w, h)},${SystemClock.elapsedRealtime() - t0})")
+                if (quality(text) < 40) offIdx = (offIdx + 1) % offsets.size
+                if (scanning) js("RXN.onText(${linesJson(text, uw, uh, off)},${SystemClock.elapsedRealtime() - t0})")
             }
             .addOnCompleteListener {
                 busy = false
@@ -228,32 +262,81 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    /** Characters read with good confidence: the score used to pick the reading direction. */
+    private fun quality(text: Text): Int {
+        var n = 0
+        for (b in text.textBlocks) for (l in b.lines) if (l.confidence >= 0.6f) n += l.text.count { it.isLetterOrDigit() }
+        return n
+    }
+
     private fun readImage(uri: Uri) {
         try {
-            val img = InputImage.fromFilePath(this, uri)
+            val bmp = decodeSampled(uri, 2200) ?: throw IllegalStateException("could not open the photo")
             val t0 = SystemClock.elapsedRealtime()
-            recognizer.process(img)
-                .addOnSuccessListener { t ->
-                    js("RXN.onImageText(${linesJson(t, img.width, img.height)},${SystemClock.elapsedRealtime() - t0})")
-                }
-                .addOnFailureListener { e -> js("RXN.onImageError(${q(e.message ?: "read failed")})") }
+            readBest(bmp, 0, null, -1, 0, t0)
         } catch (e: Exception) {
             js("RXN.onImageError(${q(e.message ?: "open failed")})")
         }
     }
 
-    /** Every text line with its position, so the app can rebuild the label's layout (columns, blocks). */
-    private fun linesJson(text: Text, w: Int, h: Int): String {
+    /** Gallery photos: try every reading direction and keep the one that reads best. */
+    private fun readBest(bmp: Bitmap, i: Int, best: Text?, bestScore: Int, bestOff: Int, t0: Long) {
+        if (i >= offsets.size || bestScore >= 120) {
+            if (best == null) js("RXN.onImageError(${q("no text found")})")
+            else js("RXN.onImageText(${linesJson(best, bmp.width, bmp.height, bestOff)},${SystemClock.elapsedRealtime() - t0})")
+            return
+        }
+        val off = offsets[i]
+        recognizer.process(InputImage.fromBitmap(bmp, off))
+            .addOnSuccessListener { t ->
+                val sc = quality(t)
+                if (sc > bestScore) readBest(bmp, i + 1, t, sc, off, t0) else readBest(bmp, i + 1, best, bestScore, bestOff, t0)
+            }
+            .addOnFailureListener { readBest(bmp, i + 1, best, bestScore, bestOff, t0) }
+    }
+
+    private fun decodeSampled(uri: Uri, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }
+
+    /**
+     * Every text line with its four corners in reading direction (so tilted labels can be straightened),
+     * its confidence, and its centre in the upright camera picture (so only text inside the frame is used).
+     */
+    private fun linesJson(text: Text, uw: Int, uh: Int, off: Int): String {
         val arr = JSONArray()
         for (block in text.textBlocks) {
             for (line in block.lines) {
-                val r = line.boundingBox ?: continue
+                val cp = line.cornerPoints ?: continue
+                if (cp.size < 4) continue
+                val pts = JSONArray()
+                var cx = 0.0
+                var cy = 0.0
+                for (p in cp) {
+                    pts.put(p.x); pts.put(p.y)
+                    cx += p.x; cy += p.y
+                }
+                cx /= cp.size; cy /= cp.size
+                val up = toUpright(cx, cy, off, uw, uh)
                 arr.put(
-                    JSONObject().put("t", line.text).put("l", r.left).put("tp", r.top).put("r", r.right).put("b", r.bottom)
+                    JSONObject().put("t", line.text).put("c", line.confidence.toDouble())
+                        .put("p", pts).put("ux", up.first).put("uy", up.second)
                 )
             }
         }
-        return JSONObject().put("w", w).put("h", h).put("lines", arr).toString()
+        return JSONObject().put("w", uw).put("h", uh).put("off", off).put("lines", arr).toString()
+    }
+
+    private fun toUpright(x: Double, y: Double, off: Int, w: Int, h: Int): Pair<Double, Double> = when (off) {
+        90 -> Pair(y, h - x)
+        180 -> Pair(w - x, h - y)
+        270 -> Pair(w - y, x)
+        else -> Pair(x, y)
     }
 
     // ---------------------------------------------------------------- sounds + vibration
@@ -361,7 +444,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openMailNow(to: String, subject: String, body: String) {
-        val base = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$to")).apply {
+        val uri = Uri.parse("mailto:" + Uri.encode(to, "@.+-_") + "?subject=" + Uri.encode(subject) + "&body=" + Uri.encode(body))
+        val base = Intent(Intent.ACTION_SENDTO, uri).apply {
             if (to.isNotBlank()) putExtra(Intent.EXTRA_EMAIL, arrayOf(to))
             putExtra(Intent.EXTRA_SUBJECT, subject)
             putExtra(Intent.EXTRA_TEXT, body)
@@ -419,6 +503,30 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun torch(on: Boolean) = runOnUiThread { camera?.cameraControl?.enableTorch(on) }
+
+        @JavascriptInterface
+        fun focus(x: Double, y: Double) = runOnUiThread {
+            val cam = camera ?: return@runOnUiThread
+            try {
+                val pt = preview.meteringPointFactory.createPoint((x * preview.width).toFloat(), (y * preview.height).toFloat())
+                cam.cameraControl.startFocusAndMetering(
+                    FocusMeteringAction.Builder(pt).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                )
+            } catch (_: Exception) {
+            }
+        }
+
+        @JavascriptInterface
+        fun setChrome(color: String, darkIcons: Boolean) = runOnUiThread {
+            try {
+                val c = Color.parseColor(color)
+                root.setBackgroundColor(c)
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT < 35) window.statusBarColor = c
+                WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = darkIcons
+            } catch (_: Exception) {
+            }
+        }
 
         @JavascriptInterface
         fun pickImage() = runOnUiThread { pickImage.launch("image/*") }
