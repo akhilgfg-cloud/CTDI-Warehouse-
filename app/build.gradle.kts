@@ -15,23 +15,24 @@ android {
         versionName = "1.0." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
     }
 
-    // One fixed key, so every new APK installs over the previous one (sideloading only).
+    // Signing key comes from the build machine (never stored in this public repo).
+    // If the SIGNING_KEYSTORE_B64 secret is set on GitHub, every APK has the same key and installs over the old one.
+    val ksPath = System.getenv("CTDI_KEYSTORE")
     signingConfigs {
-        create("sideload") {
-            storeFile = file("ctdi-release.jks")
-            storePassword = "ctdiwarehouse"
-            keyAlias = "ctdi"
-            keyPassword = "ctdiwarehouse"
+        if (ksPath != null) {
+            create("sideload") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("CTDI_KEYSTORE_PASSWORD")
+                keyAlias = "ctdi"
+                keyPassword = System.getenv("CTDI_KEYSTORE_PASSWORD")
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("sideload")
-        }
-        debug {
-            signingConfig = signingConfigs.getByName("sideload")
+            signingConfig = if (ksPath != null) signingConfigs.getByName("sideload") else signingConfigs.getByName("debug")
         }
     }
 

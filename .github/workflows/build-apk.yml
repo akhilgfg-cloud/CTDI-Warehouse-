@@ -25,6 +25,25 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          KS_PW: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ctdi.jks"
+            echo "CTDI_KEYSTORE_PASSWORD=$KS_PW" >> "$GITHUB_ENV"
+            echo "Using the saved signing key (updates install over the old app)."
+          else
+            PW="$(openssl rand -hex 16)"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/ctdi.jks" -alias ctdi -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$PW" -keypass "$PW" -dname "CN=CTDI Warehouse, O=Receiving, C=CA"
+            echo "::add-mask::$PW"
+            echo "CTDI_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+            echo "No saved key: using a one-time key (uninstall the old app before installing this one)."
+          fi
+          echo "CTDI_KEYSTORE=$RUNNER_TEMP/ctdi.jks" >> "$GITHUB_ENV"
+
       - name: Build signed APK
         run: gradle --no-daemon --stacktrace assembleRelease
 
