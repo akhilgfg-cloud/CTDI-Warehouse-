@@ -60,4 +60,6 @@ dependencies {
     implementation("androidx.camera:camera-view:$camerax")
     // On-device text reader (Latin script). The model is bundled in the APK: no download, works offline.
     implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 }

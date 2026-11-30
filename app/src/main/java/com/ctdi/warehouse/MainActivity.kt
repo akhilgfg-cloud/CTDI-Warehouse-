@@ -28,6 +28,13 @@ import android.view.KeyEvent
 import android.media.Image
 import android.view.WindowManager
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import androidx.exifinterface.media.ExifInterface
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import com.google.android.gms.tasks.Tasks
+import kotlin.math.max
 import android.graphics.Bitmap
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -86,6 +93,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var analysisExecutor: ExecutorService
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var photoCapture: ImageCapture? = null
+    private var mode = "photo"           // "photo": tap to take photos, read in the background; "live": read the video
+    @Volatile private var cameraOn = false
+    private val ocrExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     @Volatile private var capturing = false
     private var cameraProvider: ProcessCameraProvider? = null
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
@@ -117,6 +128,12 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
         analysisExecutor = Executors.newSingleThreadExecutor()
+        // label photos: deleted after 24 h, now and every 6 h in the background
+        ocrExecutor.execute { Photos.cleanup(this) }
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "photo-cleanup", ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<PhotoCleanup>(6, TimeUnit.HOURS).build()
+        )
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         root = FrameLayout(this)
@@ -174,7 +191,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (scanning) {
+        if (cameraOn) {
             stopCameraNow()
             js("RXN.onCameraPaused()")
         }
@@ -182,6 +199,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ocrExecutor.execute { Photos.cleanup(this) }
         if (pageReady) js("RXN.onResume()")
     }
 
@@ -189,7 +207,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         scanning = false
         analysisExecutor.shutdown()
-        recognizer.close()
+        ocrExecutor.shutdown()
     }
 
     // ---------------------------------------------------------------- camera + text reader
@@ -201,6 +219,10 @@ class MainActivity : AppCompatActivity() {
             try {
                 val provider = future.get()
                 cameraProvider = provider
+                if (mode == "photo") {
+                    bindPhotoMode(provider)
+                    return@addListener
+                }
                 val prev = Preview.Builder()
                     .setResolutionSelector(
                         ResolutionSelector.Builder()
@@ -243,6 +265,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 camera = cam
                 scanning = true
+                cameraOn = true
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 js("RXN.onCameraStarted(${cam.cameraInfo.hasFlashUnit()},${imageCapture != null})")
             } catch (e: Exception) {
@@ -252,8 +275,122 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    /** Photo mode: full-resolution photos (same 4:3 view as the screen), no live reading. */
+    private fun bindPhotoMode(provider: ProcessCameraProvider) {
+        val sel43 = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+        val prev = Preview.Builder().setResolutionSelector(sel43.build()).build()
+        prev.setSurfaceProvider(preview.surfaceProvider)
+        val cap = ImageCapture.Builder()
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                    .build()
+            )
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        provider.unbindAll()
+        val cam = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, prev, cap)
+        camera = cam
+        photoCapture = cap
+        cameraOn = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        js("RXN.onCameraStarted(${cam.cameraInfo.hasFlashUnit()},false,'photo')")
+    }
+
+    /** Take a photo into the app's private folder; reading happens in the background queue. */
+    private fun shoot(id: String, crop: DoubleArray) {
+        val cap = photoCapture
+        if (cap == null) {
+            js("RXN.onPhotoError(${q(id)},${q("camera not ready")})")
+            return
+        }
+        val f = File(Photos.dir(this), "$id.jpg")
+        val vw = preview.width
+        val vh = preview.height
+        cap.takePicture(
+            ImageCapture.OutputFileOptions.Builder(f).build(),
+            ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    js("RXN.onPhotoSaved(${q(id)})")
+                    ocrExecutor.execute { processPhoto(id, f, crop, vw, vh) }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    js("RXN.onPhotoError(${q(id)},${q(exception.message ?: "capture failed")})")
+                }
+            })
+    }
+
+    /** Read one saved photo: upright it, keep only what the frame showed, try every direction, keep the best. */
+    private fun processPhoto(id: String, f: File, crop: DoubleArray, vw: Int, vh: Int) {
+        try {
+            val t0 = SystemClock.elapsedRealtime()
+            var bmp = decodeFile(f, 4096) ?: throw IllegalStateException("could not open the photo")
+            bmp = rotateByExif(f, bmp)
+            val iw = bmp.width
+            val ih = bmp.height
+            if (vw > 0 && vh > 0 && crop.size == 4 && crop[2] > crop[0] && crop[3] > crop[1]) {
+                val s = max(vw.toDouble() / iw, vh.toDouble() / ih)
+                val mx = (crop[2] - crop[0]) * 0.04
+                val my = (crop[3] - crop[1]) * 0.04
+                val x0 = (((crop[0] - mx) * vw - vw / 2.0) / s + iw / 2.0).toInt().coerceIn(0, iw - 1)
+                val x1 = (((crop[2] + mx) * vw - vw / 2.0) / s + iw / 2.0).toInt().coerceIn(1, iw)
+                val y0 = (((crop[1] - my) * vh - vh / 2.0) / s + ih / 2.0).toInt().coerceIn(0, ih - 1)
+                val y1 = (((crop[3] + my) * vh - vh / 2.0) / s + ih / 2.0).toInt().coerceIn(1, ih)
+                if (x1 - x0 > 200 && y1 - y0 > 200) bmp = Bitmap.createBitmap(bmp, x0, y0, x1 - x0, y1 - y0)
+            }
+            val longSide = max(bmp.width, bmp.height)
+            if (longSide > 3000) {
+                val k = 3000.0 / longSide
+                bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt(), (bmp.height * k).toInt(), true)
+            }
+            var best: Text? = null
+            var bestScore = -1
+            var bestOff = 0
+            for (i in offsets.indices) {
+                val off = offsets[(offIdx + i) % offsets.size]
+                val t = Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, off)))
+                val sc = quality(t)
+                if (sc > bestScore) {
+                    best = t; bestScore = sc; bestOff = off
+                }
+                if (bestScore >= 120) break
+            }
+            if (bestScore > 0) offIdx = offsets.indexOf(bestOff).coerceAtLeast(0)
+            val json = best?.let { linesJson(it, bmp.width, bmp.height, bestOff) } ?: "null"
+            js("RXN.onPhotoText(${q(id)},$json,${SystemClock.elapsedRealtime() - t0})")
+        } catch (e: Exception) {
+            js("RXN.onPhotoError(${q(id)},${q(e.message ?: "read failed")})")
+        }
+    }
+
+    private fun decodeFile(f: File, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(f.absolutePath, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
+        return BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    private fun rotateByExif(f: File, bmp: Bitmap): Bitmap {
+        val deg = when (ExifInterface(f.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> 0
+        }
+        if (deg == 0) return bmp
+        val m = Matrix().apply { postRotate(deg.toFloat()) }
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+    }
+
     private fun stopCameraNow() {
         scanning = false
+        cameraOn = false
+        photoCapture = null
         try {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {
@@ -381,8 +518,10 @@ class MainActivity : AppCompatActivity() {
 
     /** Volume buttons are the shutter while the camera is open (easy with gloves). */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (scanning && (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) captureStill()
+        if (cameraOn && (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (mode == "photo") js("RXN.volumeShutter()") else captureStill()
+            }
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -600,7 +739,9 @@ class MainActivity : AppCompatActivity() {
 
     inner class Bridge {
         @JavascriptInterface
-        fun startCamera() = runOnUiThread {
+        fun startCamera(m: String) = runOnUiThread {
+            mode = if (m == "live") "live" else "photo"
+
             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
             ) {
@@ -657,6 +798,31 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun capture() = runOnUiThread { captureStill() }
+
+        /** Photo mode shutter. Crop = the on-screen frame as fractions of the screen (left, top, right, bottom). */
+        @JavascriptInterface
+        fun takePhoto(x0: Double, y0: Double, x1: Double, y1: Double): String {
+            val id = "ph" + System.currentTimeMillis().toString(36) + (0..999).random().toString(36)
+            runOnUiThread { shoot(id, doubleArrayOf(x0, y0, x1, y1)) }
+            return id
+        }
+
+        /** A kept photo, for the Needs review screen ("" once it has been deleted). */
+        @JavascriptInterface
+        fun photoUrl(id: String): String {
+            val f = File(Photos.dir(this@MainActivity), "$id.jpg")
+            return if (id.matches(Regex("[a-z0-9]+")) && f.exists()) "file://" + f.absolutePath else ""
+        }
+
+        @JavascriptInterface
+        fun deletePhoto(id: String) {
+            if (id.matches(Regex("[a-z0-9]+"))) File(Photos.dir(this@MainActivity), "$id.jpg").delete()
+        }
+
+        @JavascriptInterface
+        fun deleteAllPhotos() {
+            Photos.dir(this@MainActivity).listFiles()?.forEach { it.delete() }
+        }
 
         @JavascriptInterface
         fun pickImage() = runOnUiThread { pickImage.launch("image/*") }

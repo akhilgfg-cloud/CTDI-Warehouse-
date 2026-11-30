@@ -70,9 +70,11 @@ const FIELDS = [['First name', '#FFE8DD', '#9A3412'], ['Box count', '#E4EBFF', '
 const fillTpl = (t, ctx) => String(t || '').replace(/\{(First name|Box count|From address|Date received|Missing pieces)\}/g, (m, k) => ctx[k] == null ? m : ctx[k]);
 
 /* ---------------- storage ---------------- */
-const blank = () => ({ v: 1, pieces: [], sets: [], cur: null, people: {}, templates: TPL0.map(t => Object.assign({}, t)), defaultTpl: 't1', sound: true, seq: 1 });
+const blank = () => ({ v: 1, review: [], camMode: 'photo', pieces: [], sets: [], cur: null, people: {}, templates: TPL0.map(t => Object.assign({}, t)), defaultTpl: 't1', sound: true, seq: 1 });
 function load() { try { const s = JSON.parse(localStorage.getItem(KEY) || 'null'); if (s && Array.isArray(s.pieces)) return Object.assign(blank(), s); } catch (e) {} return blank(); }
 let DB = load();
+if (!Array.isArray(DB.review)) DB.review = [];
+if (!DB.camMode) DB.camMode = 'photo';
 function save() { try { localStorage.setItem(KEY, JSON.stringify(DB)); } catch (e) { toast('Could not save — phone storage is full', 'bad'); } }
 const uid = p => p + Date.now().toString(36) + (DB.seq++).toString(36);
 
@@ -121,7 +123,7 @@ const buzz = () => { if (!DB.sound) { N && N.haptic && N.haptic(); return; } if 
 /* ---------------- UI state ---------------- */
 const UI = { tab: 'home', pages: [], sheet: null, drawer: false, logDay: null, q: '', pplQ: '', calMonth: null,
   ex: { period: 'day', off: 0, group: 'date', only: null }, armed: {}, mailTpl: null };
-const CAM = { canCapture: false, capturing: false, lastCap: 0, streak: 0, flash: 0, open: false, started: false, error: null, hasTorch: false, torch: false, frames: 0, ms: 0, pauseUntil: 0, last: null, result: null, resT: null, pausedBySystem: false, status: '' };
+const CAM = { mode: DB.camMode || 'photo', queue: 0, recent: [], canCapture: false, capturing: false, lastCap: 0, streak: 0, flash: 0, open: false, started: false, error: null, hasTorch: false, torch: false, frames: 0, ms: 0, pauseUntil: 0, last: null, result: null, resT: null, pausedBySystem: false, status: '' };
 const top = () => UI.pages[UI.pages.length - 1] || null;
 function push(name, params) { UI.pages.push(Object.assign({ name }, params || {})); UI.drawer = false; UI.sheet = null; render(); }
 function pop() { UI.pages.pop(); render(); }
@@ -140,20 +142,22 @@ function toast(msg, kind, action) {
 /* ======================================================================
    LOGGING
    ====================================================================== */
-function commit(f, source) {
+function commit(f, source, opt) {
+  opt = opt || {};
   if (!f.person) { needsReview(f, source); return null; }                 // never an "Unknown recipient" entry
-  const set = ensureSet();
+  const set = (opt.setId && setById(opt.setId) && setById(opt.setId).status === 'open') ? setById(opt.setId) : ensureSet();
   const ex = findDup(f, set.id);
   if (ex) { buzz(); showDup(ex); return null; }
-  const p = Object.assign({ id: uid('p'), setId: set.id, receivedAt: Date.now(), source }, f);
+  const p = Object.assign({ id: uid('p'), setId: set.id, receivedAt: opt.receivedAt || Date.now(), source, photoId: opt.photoId || null }, f);
   DB.pieces.push(p); ensurePerson(p); save();
   beep();                                                                  // the scanner beep, right in the success path
-  if (CAM.open) camResult('ok', p);
-  toast('Logged ' + who(p) + ' · ' + pieceTxt(p), 'ok', { label: 'Undo', fn: () => { DB.pieces = DB.pieces.filter(x => x.id !== p.id); save(); render(); toast('Removed', 'bad'); } });
+  if (CAM.open && CAM.mode !== 'photo') camResult('ok', p);
+  if (opt.onLogged) opt.onLogged(p);
+  if (!(CAM.open && CAM.mode === 'photo')) toast('Logged ' + who(p) + ' · ' + pieceTxt(p), 'ok', { label: 'Undo', fn: () => { DB.pieces = DB.pieces.filter(x => x.id !== p.id); save(); render(); toast('Removed', 'bad'); } });
   render();
   return p;
 }
-function showDup(ex) { if (CAM.open) camResult('dup', ex); toast('Already logged: ' + who(ex) + ' · ' + pieceTxt(ex) + ' at ' + fmtTime(ex.receivedAt), 'warn'); }
+function showDup(ex) { if (CAM.open && CAM.mode === 'photo') return; if (CAM.open) camResult('dup', ex); toast('Already logged: ' + who(ex) + ' · ' + pieceTxt(ex) + ' at ' + fmtTime(ex.receivedAt), 'warn'); }
 function needsReview(f, source) {
   if (source === 'camera') { CAM.status = 'Needs review — no TO person name read'; updateCam(); return; }
   openSheet('review', { draft: f });
@@ -238,11 +242,44 @@ function onStill(frame) {
   const p = commit(f, 'camera');
   if (p) { lastLogged = { k: dupKey(p), t: now }; CAM.pauseUntil = now + 1500; CAM.lastCap = now + 1500; }
 }
+/* ---------------- photo mode: click, next, read in the background ---------------- */
+const PH = {};
+function takePhoto() {
+  if (!CAM.open || !CAM.started || CAM.mode !== 'photo' || !N || !N.takePhoto) return;
+  const v = document.querySelector('#cam .view'); if (!v) return;
+  const r = v.getBoundingClientRect(), W = window.innerWidth, H = window.innerHeight;
+  const set = ensureSet();
+  const id = N.takePhoto(r.left / W, r.top / H, r.right / W, r.bottom / H);
+  PH[id] = { takenAt: Date.now(), setId: set.id };
+  CAM.queue++; CAM.flash = Date.now(); N.haptic && N.haptic();
+  CAM.status = 'Photo taken — point at the next box'; updateCam();
+  setTimeout(() => { if (CAM.open) updateCam(); }, 160);
+}
+function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 3); if (CAM.open) updateCam(); }
+function onPhotoText(id, frame) {
+  const meta = PH[id] || { takenAt: Date.now(), setId: null }; delete PH[id];
+  const text = frame ? RX.layout(frame) : '';
+  const r = RX.parse(text, 0); r.raw = text;
+  const f = fromParse(r);
+  const toReview = reason => { DB.review.push({ id: uid('r'), photoId: id, takenAt: meta.takenAt, setId: meta.setId, f, reason }); save(); N && N.haptic && N.haptic();
+    photoDone((f.person || 'Photo') + ' — needs review: ' + reason.charAt(0).toLowerCase() + reason.slice(1), 'warn');
+    if (!CAM.open) toast('A photo needs review: ' + reason, 'warn', { label: 'Review', fn: () => push('review') }); render(); };
+  if (!f.person && !f.tracking) return toReview('Couldn’t read the label');
+  if (!f.person) return toReview('No TO person name read');
+  if (!f.tracking && !f.toAddress) return toReview('No tracking number read');
+  const multiKnown = f.tracking && DB.pieces.some(p => p.tracking === f.tracking && (p.of || 0) > 1 && p.piece);
+  if (!f.piece && !f.of && multiKnown) return toReview('Piece number not clear');
+  let logged = null;
+  commit(f, 'photo', { receivedAt: meta.takenAt, setId: meta.setId, photoId: id, onLogged: p => { logged = p; } });
+  if (logged) photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged), 'ok');
+  else { const ex = findDup(f, meta.setId || '-'); photoDone('Already logged: ' + who(f) + (ex ? ' · ' + pieceTxt(ex) : ''), 'dup'); }
+}
 function camResult(kind, p) { CAM.result = { kind, name: who(p), sub: kind === 'ok' ? pieceTxt(p) + (p.courier ? ' · ' + p.courier : '') : pieceTxt(p) + ' · logged at ' + fmtTime(p.receivedAt) }; clearTimeout(CAM.resT); CAM.resT = setTimeout(() => { CAM.result = null; updateCam(); }, 1800); updateCam(); }
 function openCamera() {
   CAM.open = true; CAM.capturing = false; CAM.streak = 0; CAM.lastCap = 0; CAM.started = false; CAM.error = null; CAM.result = null; CAM.frames = 0; CAM.last = null; CAM.status = 'Starting camera…'; CAM.torch = false; pend.clear(); lastCand = null;
   UI.drawer = false; UI.sheet = null; document.documentElement.classList.add('cam'); N && N.setChrome && N.setChrome('#111214', false); renderCam();
-  if (N) N.startCamera(); else { CAM.error = 'nocam'; renderCam(); }
+  CAM.mode = DB.camMode || 'photo';
+  if (N) N.startCamera(CAM.mode); else { CAM.error = 'nocam'; renderCam(); }
 }
 function closeCamera() { CAM.open = false; CAM.started = false; CAM.pausedBySystem = false; if (N) { N.stopCamera(); N.setChrome && N.setChrome('#F5F4F0', true); } document.documentElement.classList.remove('cam'); $('#cam').hidden = true; render(); }
 
@@ -252,10 +289,14 @@ window.RXN = {
   onShutter: () => { CAM.capturing = true; CAM.flash = Date.now(); CAM.status = 'Taking a sharp photo…'; updateCam(); },
   onStill: (frame, ms) => { CAM.ms = ms || 0; onStill(frame); },
   onStillError: m => { CAM.capturing = false; CAM.status = m === 'unavailable' ? 'This phone can’t take photos while scanning — live reading only' : 'Photo not readable — press the volume button to try again'; updateCam(); },
-  onCameraStarted: (hasTorch, canCapture) => { CAM.canCapture = canCapture !== false && !!(N && N.capture); CAM.started = true; CAM.hasTorch = !!hasTorch; CAM.error = null; CAM.status = 'Point at a shipping label'; renderCam(); },
+  volumeShutter: () => takePhoto(),
+  onPhotoSaved: () => {},
+  onPhotoText: (id, frame) => onPhotoText(id, frame),
+  onPhotoError: (id, m) => { delete PH[id]; photoDone('Photo failed: ' + m, 'warn'); },
+  onCameraStarted: (hasTorch, canCapture, mode) => { if (mode) CAM.mode = mode; CAM.canCapture = canCapture !== false && !!(N && N.capture) && CAM.mode === 'live'; CAM.started = true; CAM.hasTorch = !!hasTorch; CAM.error = null; CAM.status = 'Point at a shipping label'; renderCam(); },
   onCameraError: code => { CAM.started = false; CAM.error = String(code || 'error'); renderCam(); },
   onCameraPaused: () => { if (CAM.open) { CAM.started = false; CAM.pausedBySystem = true; } },
-  onResume: () => { if (CAM.open && CAM.pausedBySystem && N) { CAM.pausedBySystem = false; CAM.status = 'Starting camera…'; renderCam(); N.startCamera(); } },
+  onResume: () => { if (CAM.open && CAM.pausedBySystem && N) { CAM.pausedBySystem = false; CAM.status = 'Starting camera…'; renderCam(); N.startCamera(CAM.mode); } },
   onImageText: (frame, ms) => { const text = RX.layout(frame); const r = RX.parse(text, 0); r.raw = text; const f = fromParse(r);
     if (!f.person && !f.tracking) { openSheet('review', { draft: f, nothing: true }); return; } commit(f, 'photo'); },
   onImageCancelled: () => {}, onImageError: m => toast('Could not read that photo: ' + m, 'bad'),
@@ -312,6 +353,7 @@ function vHome() {
   const h = new Date().getHours();
   return `<div class="wrap">
     <div><div class="sub" style="font-weight:700">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()]}, ${MOL[new Date().getMonth()]} ${new Date().getDate()}</div><div class="h1">${h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'}</div></div>
+    ${DB.review.length ? `<button class="alert pink" style="border:0;text-align:left;width:100%;font-size:15px" data-a="menu" data-x="review">${ic('alert', 20, '#9F1F4D')}<span class="grow">${plural(DB.review.length, 'photo needs', 'photos need')} review</span>${ic('chev', 20, '#9F1F4D', 2.2)}</button>` : ''}
     ${setCard}
     <div class="grid3">${[[today.length, 'Boxes today', '#FFE8DD', '#9A3412', 'box'], [new Set(today.map(personKey)).size, 'People', '#DDF4F2', '#0B6B66', 'people'], [new Set(today.map(p => p.courier).filter(Boolean)).size, 'Couriers', '#E4EBFF', '#1D48C8', 'truck']]
       .map(([n, l, bg, fg, i]) => `<div class="card stat" style="padding:14px 12px;border-radius:20px"><span class="tile" style="width:38px;height:38px;background:${bg}">${ic(i, 20, fg)}</span><div class="n">${n}</div><div class="l">${l}</div></div>`).join('')}</div>
@@ -395,6 +437,16 @@ function pplBody() {
 }
 
 /* ---------- box details ---------- */
+function pReview() {
+  if (!DB.review.length) return `<div class="wrap"><div class="empty"><b>Nothing to review</b><span>Photos the app couldn’t read fully show up here.</span></div></div>`;
+  return `<div class="wrap" style="gap:12px"><div class="sub" style="margin:0 2px">${plural(DB.review.length, 'photo')} the app couldn’t read fully. Check the photo, fill in what’s missing, and log it. Photos are deleted 24 hours after they were taken.</div>` +
+    DB.review.slice().reverse().map(r => { const url = N && N.photoUrl ? N.photoUrl(r.photoId) : '';
+      return `<div class="card" style="overflow:hidden">${url ? `<img src="${esc(url)}" alt="Label photo" style="display:block;width:100%;max-height:300px;object-fit:contain;background:#1B1C20">` : `<div style="padding:18px;background:#EDECE6;text-align:center" class="sub">Photo deleted after 24 hours</div>`}
+        <div class="pad" style="padding:14px"><div class="row" style="justify-content:space-between"><b style="font-size:15.5px">${esc(r.f.person || 'No name read')}</b><span class="sub">${esc(fmtTime(r.takenAt))}</span></div>
+        <div class="alert pink" style="margin-top:8px;padding:8px 11px;font-size:13.5px">${esc(r.reason)}</div>
+        <div class="sub" style="margin-top:8px">${esc([r.f.courier, r.f.tracking, r.f.of ? (r.f.piece || '?') + ' of ' + r.f.of : ''].filter(Boolean).join(' · ') || 'No details read')}</div>
+        <div class="grid2" style="margin-top:12px"><button class="btn pri" style="height:52px;font-size:16px" data-a="fixReview" data-x="${r.id}">Fix and log</button><button class="btn danger" data-a="dropReview" data-x="${r.id}">Discard</button></div></div></div>`; }).join('') + '</div>';
+}
 function pBox(pg) {
   const p = DB.pieces.find(x => x.id === pg.id); if (!p) return '<div class="wrap"><div class="empty"><b>This box was deleted</b></div></div>';
   const mo = missingOf(p.tracking), got = new Set(DB.pieces.filter(x => p.tracking && x.tracking === p.tracking).map(x => x.piece)), c = coC(p.courier), k = personKey(p), email = pemail(k);
@@ -407,6 +459,7 @@ function pBox(pg) {
     <div class="m" style="font-size:22px;font-weight:700;margin-top:6px;overflow-wrap:anywhere">${esc(p.tracking || 'No tracking number read')}</div>
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid #EFEDE8"><div class="row" style="justify-content:space-between"><b style="font-size:15px">${esc(pieceTxt(p))}</b><span class="sub" style="font-weight:700">${mo.of > 1 ? (mo.of - mo.miss.length) + ' of ' + mo.of + ' scanned' : ''}</span></div>
       ${mo.of > 1 ? `<div class="dots" style="margin-top:10px">${Array.from({ length: mo.of }, (_, i) => { const n = i + 1; return got.has(n) ? `<span style="background:${n === p.piece ? c[2] : c[0]};color:${n === p.piece ? '#fff' : c[1]}">${n}</span>` : `<span class="miss">${n}</span>`; }).join('')}</div>` : ''}</div>
+    ${p.photoId && N && N.photoUrl && N.photoUrl(p.photoId) ? `<details style="margin-top:14px"><summary class="sub" style="min-height:40px;display:flex;align-items:center;font-weight:700">Label photo (deleted 24 h after it was taken)</summary><img src="${esc(N.photoUrl(p.photoId))}" alt="Label photo" style="display:block;width:100%;border-radius:14px;margin-top:6px"></details>` : ''}
     ${p.flags && p.flags.length ? `<div class="alert pink" style="margin-top:14px">${ic('alert', 18, '#9F1F4D')}<span>${p.flags.map(esc).join('<br>')}</span></div>` : ''}</div>
     <div class="card" style="padding:4px 16px;border-radius:24px">${rows.map(r => `<div class="kv"><span class="tile" style="width:38px;height:38px;border-radius:12px;background:${r[4]}">${ic(r[3], 19, r[5])}</span><span class="grow"><span class="k" style="display:block">${r[0]}</span><span class="v" style="display:block">${esc(r[1])}</span>${r[2] ? `<span class="v2" style="display:block">${esc(r[2])}</span>` : ''}</span></div>`).join('')}</div>
     <button class="btn pri" data-a="mail" data-x="${esc(k)}" data-y="${dk(p.receivedAt)}">${ic('mail', 20, '#fff')}Email ${esc(who(p).split(' ')[0])}</button>
@@ -593,25 +646,36 @@ function renderCam() {
   el.innerHTML = `<div class="ctop"><button class="cib" data-a="camClose" aria-label="Close camera">${ic('x', 22, '#fff', 2.4)}</button>
     <div class="grow" style="text-align:center"><b style="display:block;font-size:15px">${s ? 'Delivery ' + s.n + (n ? ' · ' + esc(setCourier(s)) : '') : 'Scanning'}</b><span style="font-size:12.5px;font-weight:600;color:#B9B8B1">${s ? plural(n, 'box', 'boxes') + (s.expected ? ' of ' + s.expected : '') : 'A delivery starts with the first box'}</span></div>
     <button class="cib" data-a="sound" aria-label="Sound">${ic(DB.sound ? 'sOn' : 'sOff', 22, DB.sound ? '#fff' : '#77766F')}</button></div>
-    <div class="view ${CAM.started ? '' : 'nocam'}"><div class="corners"><i></i><i></i><i></i><i></i></div>${CAM.started ? '<div class="hint">Any angle · volume button = sharp photo</div>' : ''}
+    <div class="view ${CAM.started ? '' : 'nocam'}"><div class="corners"><i></i><i></i><i></i><i></i></div>
+      <div class="modes"><button class="${CAM.mode === 'photo' ? 'on' : ''}" data-a="camMode" data-x="photo">Photo</button><button class="${CAM.mode === 'live' ? 'on' : ''}" data-a="camMode" data-x="live">Live scan</button></div>
+      ${CAM.started ? `<div class="hint" style="top:66px">${CAM.mode === 'photo' ? 'Fill the frame with the label · tap the button or press volume' : 'Any angle · volume button = sharp photo'}</div>` : ''}
       ${msg ? `<div class="msg">${msg}</div>` : (!CAM.started ? '<div class="msg"><b style="font-size:16px">Starting camera…</b></div>' : '')}
       <div id="camRes"></div></div>
     <div class="cbot"><div class="st"><i id="camDot"></i><span id="camSt" class="grow"></span><span id="camMs" style="font-size:12px;color:#A9A8A1"></span><button class="cbtn" id="camRev" style="height:34px;padding:0 10px;font-size:12.5px" data-a="camReview" hidden>Review</button></div>
       <div class="fgrid" id="camF"></div>
-      <div class="row" style="gap:10px"><button class="cbtn" data-a="gallery">${ic('img', 19, '#fff')}Gallery</button><span class="grow" style="display:flex;justify-content:center"><button class="shutter" data-a="shutter" aria-label="Take a sharp photo of the label" ${CAM.started && CAM.canCapture ? '' : 'disabled'}><i></i></button></span>
+      <div class="row" style="gap:10px"><button class="cbtn" data-a="gallery">${ic('img', 19, '#fff')}Gallery</button><span class="grow" style="display:flex;justify-content:center"><button class="shutter" data-a="shutter" aria-label="Take a photo of the label" ${CAM.started && (CAM.mode === 'photo' || CAM.canCapture) ? '' : 'disabled'}><i></i></button></span>
         ${CAM.hasTorch ? `<button class="cib" style="width:46px;height:46px;border-radius:15px;background:${CAM.torch ? '#F2A10C' : '#2A2B30'}" data-a="torch" aria-label="Torch">${ic('bolt', 20, CAM.torch ? '#15161A' : '#fff')}</button>` : ''}</div></div>`;
   updateCam();
 }
 function updateCam() {
   if (!CAM.open || !$('#camSt')) return;
   const f = CAM.last;
-  $('#camSt').textContent = CAM.result ? (CAM.result.kind === 'ok' ? 'Read and logged' : 'Duplicate — already logged, no new entry') : (CAM.started ? CAM.status : (CAM.error ? 'Camera not running' : 'Starting camera…'));
+  const photo = CAM.mode === 'photo';
+  $('#camSt').textContent = photo && CAM.started ? (CAM.queue ? 'Reading ' + plural(CAM.queue, 'photo') + '… keep going' : (CAM.recent.length ? 'Ready for the next box' : 'Point at a label and take a photo')) : CAM.result ? (CAM.result.kind === 'ok' ? 'Read and logged' : 'Duplicate — already logged, no new entry') : (CAM.started ? CAM.status : (CAM.error ? 'Camera not running' : 'Starting camera…'));
   $('#camDot').style.background = CAM.result ? (CAM.result.kind === 'ok' ? '#46C983' : '#F2B53A') : '#FF7A45';
   $('#camMs').textContent = CAM.started && CAM.ms ? (CAM.ms / 1000).toFixed(1) + ' s' : '';
   const fl = [['To', f && f.person], ['Courier', f && f.courier], [f && f.trkLabel ? f.trkLabel + ' (printed)' : 'Tracking (printed)', f && f.tracking], ['Piece', f && f.piece ? f.piece + (f.of ? ' of ' + f.of : '') : '']];
-  $('#camF').innerHTML = fl.map(([k, v], i) => `<div class="f"><span>${esc(k)}</span><b class="${v ? 'on' : ''} ${i === 2 ? 'm' : ''}">${esc(v || '—')}</b></div>`).join('');
-  $('#camRev').hidden = !(lastCand && Date.now() - lastCand.t < 5000 && !CAM.result);
-  $('#cam').className = (CAM.result ? CAM.result.kind : '') + (CAM.capturing ? ' snap' : '');
+  if (photo) {
+    $('#camF').style.gridTemplateColumns = '1fr';
+    $('#camF').innerHTML = CAM.recent.length ? CAM.recent.map(x => `<div class="f" style="min-height:0;padding:8px 12px;display:flex;align-items:center;gap:8px"><i style="width:8px;height:8px;border-radius:50%;flex:none;background:${x.kind === 'ok' ? '#46C983' : x.kind === 'dup' ? '#F2B53A' : '#FF7A45'}"></i><b class="on" style="font-size:13.5px">${esc(x.line)}</b></div>`).join('')
+      : `<div class="f" style="min-height:0;padding:10px 12px"><b class="on" style="font-size:13.5px;white-space:normal;line-height:1.4">Each photo is read in the background and beeps when logged. Photos stay inside the app and are deleted after 24 hours.</b></div>`;
+    $('#camMs').textContent = '';
+  } else {
+    $('#camF').style.gridTemplateColumns = '';
+    $('#camF').innerHTML = fl.map(([k, v], i) => `<div class="f"><span>${esc(k)}</span><b class="${v ? 'on' : ''} ${i === 2 ? 'm' : ''}">${esc(v || '—')}</b></div>`).join('');
+  }
+  $('#camRev').hidden = photo || !(lastCand && Date.now() - lastCand.t < 5000 && !CAM.result);
+  $('#cam').className = (CAM.result && !photo ? CAM.result.kind : '') + ((CAM.capturing || Date.now() - CAM.flash < 150) ? ' snap' : '');
   const r = CAM.result;
   $('#camRes').innerHTML = r ? `<div class="res"><span class="ic" style="background:${r.kind === 'ok' ? '#1E9E5A' : '#C98A10'}">${ic(r.kind === 'ok' ? 'check' : 'dup', 26, '#fff', 2.6)}</span><span class="grow"><span style="display:block;font-size:12.5px;font-weight:800;color:${r.kind === 'ok' ? '#146E3F' : '#7F5200'}">${r.kind === 'ok' ? 'Logged' : 'Already logged — no new entry'}</span><b style="display:block;font-size:19px;letter-spacing:-.02em">${esc(r.name)}</b><span style="display:block;font-size:14px;font-weight:600;color:#45443F">${esc(r.sub)}</span></span></div>` : '';
 }
@@ -619,7 +683,7 @@ function updateCam() {
 /* ---------- drawer & sheets ---------- */
 function drawerHtml() {
   const items = [['scan', 'Scan', '', '#FFE8DD', '#9A3412', 'scan'], ['tab:log', 'Log', DB.pieces.length, '#E4EBFF', '#1D48C8', 'log'], ['sets', 'Delivery Sets', DB.sets.length, '#DDF4F2', '#0B6B66', 'sets'],
-    ['tab:people', 'People & Notices', Object.keys(DB.people).length, '#FCE3EC', '#AE2457', 'people'], ['templates', 'Email templates', DB.templates.length, '#E4EBFF', '#1D48C8', 'tpl'], ['export', 'Export', '', '#FDF0D2', '#7F5200', 'exp']];
+    ['tab:people', 'People & Notices', Object.keys(DB.people).length, '#FCE3EC', '#AE2457', 'people'], ['templates', 'Email templates', DB.templates.length, '#E4EBFF', '#1D48C8', 'tpl'], ['review', 'Needs review', DB.review.length || '', '#FCE3EC', '#AE2457', 'alert'], ['export', 'Export', '', '#FDF0D2', '#7F5200', 'exp']];
   return `<button class="scrim" data-a="drawerClose" aria-label="Close menu"></button><div class="drawer">
     <div class="row" style="padding:0 4px 18px;border-bottom:1px solid #EFEDE8"><span class="tile" style="width:52px;height:52px;border-radius:17px;background:#F2551D">${ic('box', 28, '#fff')}</span><div><b style="display:block;font-size:19px;letter-spacing:-.02em">CTDI Warehouse</b><span class="sub">Receiving · v${esc((N && N.version && N.version()) || '1.0')}</span></div></div>
     <div style="display:flex;flex-direction:column;gap:2px;margin-top:12px">${items.map(([a, l, c, bg, fg, i]) => `<button class="mi" data-a="menu" data-x="${a}"><span class="tile" style="width:42px;height:42px;border-radius:14px;background:${bg}">${ic(i, 21, fg)}</span><span class="t">${l}</span><span class="c">${c === '' ? '' : c}</span></button>`).join('')}
@@ -659,7 +723,8 @@ function sheetHtml() {
   else if (S.name === 'edit' || S.name === 'review') {
     const p = S.name === 'edit' ? DB.pieces.find(x => x.id === S.id) : S.draft; if (!p) return '';
     const F = (id, l, v, extra = '') => `<label class="fld"><span class="lbl">${l}</span><input class="in" id="e_${id}" value="${esc(v || '')}" ${extra}></label>`;
-    h = `<div class="h2" style="margin-bottom:6px">${S.name === 'edit' ? 'Edit box' : 'Needs review'}</div>${S.name === 'review' ? `<div class="alert pink" style="margin-bottom:12px">${S.nothing ? 'No label details were found in that photo. Type them in, or try a sharper, straight-on photo.' : 'The label was read but no TO person name was found, so nothing was logged. Check the details and type the person’s name.'}</div>` : ''}
+    const rv = S.reviewId ? DB.review.find(y => y.id === S.reviewId) : null, rvUrl = rv && N && N.photoUrl ? N.photoUrl(rv.photoId) : '';
+    h = `<div class="h2" style="margin-bottom:6px">${S.name === 'edit' ? 'Edit box' : 'Needs review'}</div>${rvUrl ? `<img src="${esc(rvUrl)}" alt="Label photo" style="display:block;width:100%;max-height:340px;object-fit:contain;background:#1B1C20;border-radius:16px;margin-bottom:12px">` : ''}${S.name === 'review' ? `<div class="alert pink" style="margin-bottom:12px">${rv ? esc(rv.reason) + ' — check the photo and fill in what’s missing.' : S.nothing ? 'No label details were found in that photo. Type them in, or try a sharper, straight-on photo.' : 'The label was read but no TO person name was found, so nothing was logged. Check the details and type the person’s name.'}</div>` : ''}
       ${F('person', 'Person (TO) — required', p.person, 'autocomplete="off"')}${F('company', 'Company', p.company)}
       <div class="lbl">Courier</div><div class="row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">${Object.keys(CO).map(n => `<button class="pill" style="height:38px" data-a="pickCourier" data-x="${n}">${n}</button>`).join('')}</div>${F('courier', 'Courier name', p.courier)}
       ${F('tracking', 'Tracking / Way Bill (as printed)', p.tracking, 'autocapitalize="characters" class="in m"')}
@@ -693,8 +758,8 @@ function render() {
     const s = setById(pg.id), n = s ? setPieces(s.id).length : 0;
     body = `<div class="signoff"><div class="grow" style="display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center"><span style="min-height:40px;padding:6px 18px;border-radius:14px;background:#fff;color:#15161A;font-size:18px;font-weight:800;display:inline-flex;align-items:center;text-align:center">${esc(s ? (setCouriers(s).join(' · ') || 'Delivery') : '')}</span><div class="num">${n}</div><div style="font-size:28px;font-weight:800;letter-spacing:-.02em;margin-top:6px">${n === 1 ? 'box' : 'boxes'} received</div><div style="font-size:19px;font-weight:700;margin-top:14px">${s ? esc(fmtDT(s.finishedAt || Date.now())) : ''}</div></div><button class="btn wide" style="height:66px;border:0;font-size:20px;color:#15161A" data-a="signoffDone">Done</button></div>`;
   } else if (pg) {
-    const titles = { box: 'Box details', email: 'Email preview', sets: 'Delivery sets', set: 'Delivery set', export: 'Export', templates: 'Email templates', tpl: pg.draft && !pg.draft.id ? 'New template' : 'Edit template' };
-    const v = { box: pBox, email: pEmail, sets: pSets, set: pSet, export: pExport, templates: pTemplates, tpl: pTplEdit }[pg.name](pg);
+    const titles = { review: 'Needs review', box: 'Box details', email: 'Email preview', sets: 'Delivery sets', set: 'Delivery set', export: 'Export', templates: 'Email templates', tpl: pg.draft && !pg.draft.id ? 'New template' : 'Edit template' };
+    const v = { review: pReview, box: pBox, email: pEmail, sets: pSets, set: pSet, export: pExport, templates: pTemplates, tpl: pTplEdit }[pg.name](pg);
     body = `<div class="page"><div class="hdr"><button class="ib" data-a="back" aria-label="Back">${ic('back', 22, '#15161A', 2.4)}</button><div class="ttl"><b>${titles[pg.name]}</b></div></div><div class="scroll">${v}</div></div>`;
   } else {
     body = hdr() + `<div class="scroll">${UI.tab === 'log' ? vLog() : UI.tab === 'people' ? vPeople() : vHome()}</div>` + tabs();
@@ -715,9 +780,10 @@ const A = {
   drawer: () => { UI.drawer = true; render(); }, drawerClose: () => { UI.drawer = false; render(); },
   menu: x => { UI.drawer = false; if (x === 'scan') return openCamera(); if (x.startsWith('tab:')) return A.tab(x.slice(4)); UI.pages = []; push(x); },
   sound: () => { DB.sound = !DB.sound; save(); if (DB.sound) beep(); render(); },
-  scan: () => openCamera(), camClose: () => closeCamera(), camRetry: () => { CAM.error = null; CAM.status = 'Starting camera…'; renderCam(); N && N.startCamera(); },
+  scan: () => openCamera(), camClose: () => closeCamera(), camRetry: () => { CAM.error = null; CAM.status = 'Starting camera…'; renderCam(); N && N.startCamera(CAM.mode); },
+  camMode: x => { if (x === CAM.mode) return; DB.camMode = x; save(); CAM.mode = x; CAM.started = false; CAM.status = 'Starting camera…'; pend.clear(); lastCand = null; renderCam(); N && N.startCamera(x); },
   appSettings: () => N && N.openAppSettings(), torch: () => { CAM.torch = !CAM.torch; N && N.torch(CAM.torch); renderCam(); },
-  shutter: () => { if (N && N.capture) N.capture(); },
+  shutter: () => { if (CAM.mode === 'photo') takePhoto(); else if (N && N.capture) N.capture(); },
   gallery: () => { if (N) N.pickImage(); else toast('Gallery needs the Android app', 'warn'); },
   camReview: () => { if (!lastCand) return; const d = lastCand.m; closeCamera(); openSheet(d.person ? 'review' : 'review', { draft: d }); },
   logToday: () => { UI.tab = 'log'; UI.logDay = todayK(); UI.q = ''; render(); },
@@ -733,7 +799,10 @@ const A = {
     const upd = { person: tc(val('e_person')), company: code(val('e_company')), courier: val('e_courier'), tracking: val('e_tracking').toUpperCase().replace(/\s+/g, ''), piece: num('e_piece'), of: num('e_of'), toAddress: val('e_toAddress'), fromCompany: val('e_fromCompany'), fromName: val('e_fromName'), fromAddress: val('e_fromAddress'), labelDate: val('e_labelDate'), weight: val('e_weight') };
     if (!upd.person) { toast("Type the TO person's name — boxes are logged under a person", 'warn'); return; }
     if (upd.piece && upd.of && upd.piece > upd.of) { toast('Piece number is bigger than the total', 'warn'); return; }
-    if (S.name === 'review') { const d = Object.assign({}, S.draft, upd, { trkLabel: (S.draft && S.draft.trkLabel) || 'Tracking' }); UI.sheet = null; commit(d, (S.draft && S.draft.raw) ? 'photo' : 'manual'); return; }
+    if (S.name === 'review') { const d = Object.assign({}, S.draft, upd, { trkLabel: (S.draft && S.draft.trkLabel) || 'Tracking' }); UI.sheet = null;
+      const r = S.reviewId ? DB.review.find(y => y.id === S.reviewId) : null;
+      let ok = null; commit(d, (S.draft && S.draft.raw) ? 'photo' : 'manual', r ? { receivedAt: r.takenAt, setId: r.setId, photoId: r.photoId, onLogged: p => { ok = p; } } : { onLogged: p => { ok = p; } });
+      if (ok && r) { DB.review = DB.review.filter(y => y.id !== r.id); save(); render(); } return; }
     const p = DB.pieces.find(x => x.id === S.id); if (!p) return;
     if (findDup(upd, p.setId, p.id)) { toast('Another box already has that tracking number and piece', 'warn'); return; }
     Object.assign(p, upd, { flags: [] }); ensurePerson(p); save(); UI.sheet = null; render(); toast('Saved', 'ok'); },
@@ -777,8 +846,10 @@ const A = {
   exShare: () => { const D = UI._ex; saveBytes(D.file + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', XLSXW.toBase64(buildXlsx(D)), true); },
   exCsv: () => { const D = UI._ex; saveBytes(D.file + '.csv', 'text/csv', utf8b64(buildCsv(D))); },
   clear: () => { UI.drawer = false; openSheet('clear'); },
-  doClear: () => { if (!UI.armed.clear) { UI.armed.clear = true; render(); return; } DB = blank(); save(); UI.sheet = null; UI.pages = []; UI.tab = 'home'; render(); toast('All data cleared', 'bad'); },
+  doClear: () => { if (!UI.armed.clear) { UI.armed.clear = true; render(); return; } DB = blank(); save(); N && N.deleteAllPhotos && N.deleteAllPhotos(); UI.sheet = null; UI.pages = []; UI.tab = 'home'; render(); toast('All data cleared', 'bad'); },
   demo: () => { loadDemo(); UI.drawer = false; render(); toast('Demo data loaded — use Clear data to remove it', 'ok'); },
+  fixReview: x => { const r = DB.review.find(y => y.id === x); if (r) openSheet('review', { draft: r.f, reviewId: r.id }); },
+  dropReview: x => { const r = DB.review.find(y => y.id === x); DB.review = DB.review.filter(y => y.id !== x); save(); if (r && N && N.deletePhoto && !DB.pieces.some(p => p.photoId === r.photoId)) N.deletePhoto(r.photoId); render(); toast('Discarded', 'bad'); },
   sheetClose: () => closeSheet(),
   toastAct: () => { $('#toast').hidden = true; if (toastAct) toastAct.fn(); }
 };
