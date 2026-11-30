@@ -96,7 +96,10 @@ const rangeTxt = m => { const out = []; let i = 0; while (i < m.length) { let j 
 function newSet(expected) { const s = { id: uid('s'), n: DB.sets.length + 1, startedAt: Date.now(), finishedAt: null, expected: expected || null, status: 'open' }; DB.sets.push(s); DB.cur = s.id; save(); return s; }
 const ensureSet = () => curSet() || newSet(null);
 function ensurePerson(p) { const k = personKey(p); if (!DB.people[k]) DB.people[k] = { name: who(p), email: '', company: p.company || '' }; else if (!DB.people[k].company && p.company) DB.people[k].company = p.company; return k; }
-function findDup(f, setId, exceptId) { const k = dupKey(Object.assign({}, f, { setId })); return DB.pieces.find(p => p.id !== exceptId && dupKey(p) === k) || null; }
+function findDup(f, setId, exceptId) { const g = Object.assign({}, f, { setId }), k = dupKey(g);
+  // same box photographed twice where only one photo showed the tracking number: same delivery, person and piece
+  const loose = p => (!p.tracking || !g.tracking) && p.setId === setId && personKey(p) === personKey(g) && (p.piece || 1) === (g.piece || 1) && (p.of || 0) === (g.of || 0);
+  return DB.pieces.find(p => p.id !== exceptId && (dupKey(p) === k || loose(p))) || null; }
 function trkLabel(raw, trk) { const u = String(raw || '').toUpperCase(); if (/WAY ?BILL/.test(u)) return 'Way Bill'; if (/\bPIN\b/.test(u)) return 'PIN'; if (/SHIPMENT/.test(u)) return 'Shipment'; if (/^1Z/.test(trk || '')) return 'Tracking'; return 'Tracking'; }
 /* a lone sender line is treated as the sender company */
 function fromParse(f) {
@@ -258,9 +261,13 @@ function takePhoto() {
 function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 3); if (CAM.open) updateCam(); }
 function onPhotoText(id, frame) {
   const meta = PH[id] || { takenAt: Date.now(), setId: null }; delete PH[id];
-  const text = frame ? RX.layout(frame) : '';
-  const r = RX.parse(text, 0); r.raw = text;
-  const f = fromParse(r);
+  // the phone sends several readings (turned, zoomed in); keep the one that gives the most of what a box needs
+  const frames = Array.isArray(frame) ? frame : (frame ? [frame] : []);
+  let f = null, fs = -1;
+  for (const fr of frames) { const text = RX.layout(fr); const r = RX.parse(text, 0); r.raw = text; const c = fromParse(r);
+    const sc = (c.person ? 8 : 0) + (c.toAddress ? 4 : 0) + ((c.fromCompany || c.fromName) ? 3 : 0) + (c.fromAddress ? 2 : 0) + (c.tracking ? 2 : 0) + (c.of ? 1 : 0) + (c.courier ? 1 : 0);
+    if (sc > fs) { f = c; fs = sc; } }
+  if (!f) { const r = RX.parse('', 0); r.raw = ''; f = fromParse(r); }
   const toReview = reason => { DB.review.push({ id: uid('r'), photoId: id, takenAt: meta.takenAt, setId: meta.setId, f, reason }); save(); N && N.haptic && N.haptic();
     photoDone((f.person || 'Photo') + ' — needs review: ' + reason.charAt(0).toLowerCase() + reason.slice(1), 'warn');
     if (!CAM.open) toast('A photo needs review: ' + reason, 'warn', { label: 'Review', fn: () => push('review') }); render(); };
@@ -271,7 +278,7 @@ function onPhotoText(id, frame) {
   if (!f.piece && !f.of && multiKnown) return toReview('Piece number not clear');
   let logged = null;
   commit(f, 'photo', { receivedAt: meta.takenAt, setId: meta.setId, photoId: id, onLogged: p => { logged = p; } });
-  if (logged) photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged), 'ok');
+  if (logged) photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged) + ((logged.fromCompany || logged.fromName) ? ' · from ' + (logged.fromCompany || logged.fromName) : ''), 'ok');
   else { const ex = findDup(f, meta.setId || '-'); photoDone('Already logged: ' + who(f) + (ex ? ' · ' + pieceTxt(ex) : ''), 'dup'); }
 }
 function camResult(kind, p) { CAM.result = { kind, name: who(p), sub: kind === 'ok' ? pieceTxt(p) + (p.courier ? ' · ' + p.courier : '') : pieceTxt(p) + ' · logged at ' + fmtTime(p.receivedAt) }; clearTimeout(CAM.resT); CAM.resT = setTimeout(() => { CAM.result = null; updateCam(); }, 1800); updateCam(); }
@@ -445,7 +452,7 @@ function pReview() {
         <div class="pad" style="padding:14px"><div class="row" style="justify-content:space-between"><b style="font-size:15.5px">${esc(r.f.person || 'No name read')}</b><span class="sub">${esc(fmtTime(r.takenAt))}</span></div>
         <div class="alert pink" style="margin-top:8px;padding:8px 11px;font-size:13.5px">${esc(r.reason)}</div>
         <div class="sub" style="margin-top:8px">${esc([r.f.courier, r.f.tracking, r.f.of ? (r.f.piece || '?') + ' of ' + r.f.of : ''].filter(Boolean).join(' · ') || 'No details read')}</div>
-        ${r.f.raw ? `<details style="margin-top:8px"><summary class="sub" style="min-height:36px;display:flex;align-items:center;font-weight:700">What the app read</summary><pre style="white-space:pre-wrap;font:12px/1.45 'JetBrains Mono',monospace;background:#F2F1EC;border-radius:10px;padding:10px;margin:6px 0 0;max-height:260px;overflow:auto">${esc(r.f.raw.replace(/\n?§BLK\n?/g, '\n— \n'))}</pre></details>` : ''}
+        ${r.f.raw ? `<details style="margin-top:8px"><summary style="min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 14px;border-radius:12px;background:#EDECE6;font-weight:800;font-size:14px;color:#2A2B30;cursor:pointer">Show what the app read ▾</summary><pre style="white-space:pre-wrap;font:12px/1.45 'JetBrains Mono',monospace;background:#F2F1EC;border-radius:10px;padding:10px;margin:6px 0 0;max-height:260px;overflow:auto">${esc(r.f.raw.replace(/\n?§BLK\n?/g, '\n— \n'))}</pre></details>` : ''}
         <div class="grid2" style="margin-top:12px"><button class="btn pri" style="height:52px;font-size:16px" data-a="fixReview" data-x="${r.id}">Fix and log</button><button class="btn danger" data-a="dropReview" data-x="${r.id}">Discard</button></div></div></div>`; }).join('') + '</div>';
 }
 function pBox(pg) {

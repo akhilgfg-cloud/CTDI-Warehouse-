@@ -342,29 +342,65 @@ class MainActivity : AppCompatActivity() {
                 val y1 = (((crop[3] + my) * vh - vh / 2.0) / s + ih / 2.0).toInt().coerceIn(1, ih)
                 if (x1 - x0 > 200 && y1 - y0 > 200) bmp = Bitmap.createBitmap(bmp, x0, y0, x1 - x0, y1 - y0)
             }
-            val longSide = max(bmp.width, bmp.height)
-            if (longSide > 3000) {
-                val k = 3000.0 / longSide
-                bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt(), (bmp.height * k).toInt(), true)
+            bmp = fitLong(bmp, 3200)
+            // 1) read the photo turned all four ways (the image itself is turned, so positions are simple)
+            data class Read(val off: Int, val text: Text, val score: Int, val w: Int, val h: Int, val zoom: Boolean)
+            val reads = ArrayList<Read>()
+            for (off in offsets) {
+                val r = turn(bmp, off)
+                val t = Tasks.await(recognizer.process(InputImage.fromBitmap(r, 0)))
+                reads.add(Read(off, t, quality(t), r.width, r.height, false))
+                if (r !== bmp) r.recycle()
             }
-            var best: Text? = null
-            var bestScore = -1
-            var bestOff = 0
-            for (i in offsets.indices) {
-                val off = offsets[(offIdx + i) % offsets.size]
-                val t = Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, off)))
-                val sc = quality(t)
-                if (sc > bestScore) {
-                    best = t; bestScore = sc; bestOff = off
+            reads.sortByDescending { it.score }
+            val top = reads.first()
+            // 2) zoom in on the label: crop to where the text is and enlarge, then read again
+            if (top.score > 0) {
+                val r = turn(bmp, top.off)
+                var x0 = Int.MAX_VALUE; var y0 = Int.MAX_VALUE; var x1 = 0; var y1 = 0
+                for (b in top.text.textBlocks) for (l in b.lines) {
+                    val bb = l.boundingBox ?: continue
+                    if (l.text.count { it.isLetterOrDigit() } < 3) continue
+                    x0 = minOf(x0, bb.left); y0 = minOf(y0, bb.top); x1 = maxOf(x1, bb.right); y1 = maxOf(y1, bb.bottom)
                 }
-                if (bestScore >= 120) break
+                if (x1 > x0 && y1 > y0) {
+                    val mx = ((x1 - x0) * 0.08).toInt() + 20
+                    val my = ((y1 - y0) * 0.08).toInt() + 20
+                    val cx0 = (x0 - mx).coerceIn(0, r.width - 1); val cy0 = (y0 - my).coerceIn(0, r.height - 1)
+                    val cx1 = (x1 + mx).coerceIn(cx0 + 1, r.width); val cy1 = (y1 + my).coerceIn(cy0 + 1, r.height)
+                    val cw = cx1 - cx0; val ch = cy1 - cy0
+                    if (cw * ch < r.width * r.height * 0.8 && cw > 100 && ch > 100) {
+                        var z = Bitmap.createBitmap(r, cx0, cy0, cw, ch)
+                        val k = minOf(2.5, 3200.0 / max(cw, ch))
+                        if (k > 1.05) z = Bitmap.createScaledBitmap(z, (cw * k).toInt(), (ch * k).toInt(), true)
+                        val t = Tasks.await(recognizer.process(InputImage.fromBitmap(z, 0)))
+                        reads.add(0, Read(top.off, t, quality(t), z.width, z.height, true))
+                        z.recycle()
+                    }
+                }
+                if (r !== bmp) r.recycle()
             }
-            if (bestScore > 0) offIdx = offsets.indexOf(bestOff).coerceAtLeast(0)
-            val json = best?.let { linesJson(it, bmp.width, bmp.height, bestOff) } ?: "null"
-            js("RXN.onPhotoText(${q(id)},$json,${SystemClock.elapsedRealtime() - t0})")
+            // send every useful reading; the app keeps the one that gives a name and address
+            val best = reads.maxOf { it.score }
+            val arr = reads.filter { it.score > 0 && it.score >= best * 0.3 }.take(4)
+                .joinToString(",", "[", "]") { linesJson(it.text, it.w, it.h, 0) }
+            js("RXN.onPhotoText(${q(id)},$arr,${SystemClock.elapsedRealtime() - t0})")
         } catch (e: Exception) {
             js("RXN.onPhotoError(${q(id)},${q(e.message ?: "read failed")})")
         }
+    }
+
+    private fun fitLong(b: Bitmap, maxSide: Int): Bitmap {
+        val l = max(b.width, b.height)
+        if (l <= maxSide) return b
+        val k = maxSide.toDouble() / l
+        return Bitmap.createScaledBitmap(b, (b.width * k).toInt(), (b.height * k).toInt(), true)
+    }
+
+    private fun turn(b: Bitmap, deg: Int): Bitmap {
+        if (deg % 360 == 0) return b
+        val m = Matrix().apply { postRotate(deg.toFloat()) }
+        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
     }
 
     private fun decodeFile(f: File, maxSide: Int): Bitmap? {
