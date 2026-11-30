@@ -22,6 +22,7 @@ const TO_RE=new RegExp('^(?:SHIP\\s*T[O0]|DELIVER(?:Y)?\\s*T[O0]|CONSIGNEE|RECIP
 const FROM_RE=new RegExp('^(?:SHIP\\s*FR[O0]M|SHIPPER|SENDER|RETURN\\s*(?:T[O0]|ADDRESS)|FR[O0]M)'+BI+'(?:\\s*[:;.\\-]+\\s*|\\s+|$)');
 const STOP=/^(?:PIECES?|PCS?|PCE|PKG|SHIPMENT|SHIP\s*DATE|SHIP\s*VIA|TRACKING|TRK|TRACK|WEIGHT|POIDS|WGT|WT|REF(?:ERENCE)?|DATE|SERVICE|ACC(?:OUN)?T|INVOICE|DIMS?|BILL|WAY\s*BILL|LOAD|CARRIER|ORDER|AWB|WAYBILL|PIN|ROUTE|DEPOT|GROUND|EXPRESS|PRIORITY|PACKING|CANPAR|UPS|FEDEX|FED EX|PUROLATOR|DHL|INTELCOM|CANADA POST|POSTES CANADA|EXPEDITED)\b/;
 const PIECE_RE=/\b(?:PIECES?|PCE|PCS?|PKG|PACKAGE|BOX|PARCEL|COLIS|CTN|CARTON)\s*(?:NO\.?|#)?\s*[:.]?\s*(\d{1,3})\s*(?:OF|0F|DE|\/|-|OUT OF)\s*(\d{1,3})\b/;
+const SIDE=/^(?:SHIP\s*DATE|DATE|WEIGHT|POIDS|WGT|WT|REF(?:ERENCE)?|SERVICE|ACC(?:OUN)?T|INVOICE|DIMS?|ROUTE|DEPOT|GROUND|EXPRESS|PRIORITY)\b/;
 const PIECE2=/\b(\d{1,3})\s*(?:OF|0F)\s*(\d{1,3})\b/;
 const COLHEAD=/\b(SHIP\s*FR[O0]M|SHIP\s*T[O0]|FR[O0]M|T[O0]|SHIPPER|CONSIGNEE|SOLD\s*TO|BILL\s*TO)\b\s*[:/]/;
 
@@ -106,7 +107,7 @@ function courierOf(U,trk){
 }
 function iso(y,mo,d){y=+y;mo=+mo;d=+d;if(y<100)y+=2000;if(y<2000||y>2099||mo<1||mo>12||d<1||d>31)return '';return y+'-'+String(mo).padStart(2,'0')+'-'+String(d).padStart(2,'0');}
 function dateIn(s){let m;
-  if(m=s.match(new RegExp('\\b'+MONS+'\\s*(\\d{1,2})(?:ST|ND|RD|TH)?,?\\s*(\\d{4}|\\d{2})\\b')))return iso(m[3],MON[m[1]],m[2]);
+  if(m=s.match(new RegExp('\\b'+MONS+'\\s*(\\d{1,2})(?!\\d)(?:ST|ND|RD|TH)?(?:,\\s*|\\s+)(\\d{4}|\\d{2})\\b')))return iso(m[3],MON[m[1]],m[2]);
   if(m=s.match(new RegExp('\\b(\\d{1,2})\\s*-?\\s*'+MONS+'\\s*-?,?\\s*(\\d{4}|\\d{2})\\b')))return iso(m[3],MON[m[2]],m[1]);
   if(m=s.match(/\b(20\d{2})[\-\/.](\d{1,2})[\-\/.](\d{1,2})\b/))return iso(m[1],m[2],m[3]);
   if(m=s.match(/\b(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2}|\d{2})\b/)){const a=+m[1],b=+m[2];return a>12?iso(m[3],b,a):iso(m[3],a,b);}
@@ -127,6 +128,7 @@ function grabBlock(L,start,first){
   if(first){out.push(first);if(hasEnd(first))got=true;}
   for(let i=start;i<L.length&&out.length<8;i++){
     const s=L[i];
+    if(SIDE.test(s)&&!got)continue;
     if(TO_RE.test(s)||FROM_RE.test(s)||STOP.test(s)||isIdLine(s)||PIECE_RE.test(s))break;
     if(got){if(POSTALONLY.test(s)||PHONE.test(s)||COUNTRY.test(s)){out.push(s);end=i;continue;}break;}
     out.push(s);end=i;if(hasEnd(s))got=true;
