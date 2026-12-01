@@ -97,6 +97,7 @@ class MainActivity : AppCompatActivity() {
     private var mode = "photo"           // "photo": tap to take photos, read in the background; "live": read the video
     @Volatile private var cameraOn = false
     private val ocrExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val ai = LabelAI { st -> js("RXN.onAiStatus&&RXN.onAiStatus(${q(st)})") }
     @Volatile private var capturing = false
     private var cameraProvider: ProcessCameraProvider? = null
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
@@ -130,6 +131,7 @@ class MainActivity : AppCompatActivity() {
         analysisExecutor = Executors.newSingleThreadExecutor()
         // label photos: deleted after 24 h, now and every 6 h in the background
         ocrExecutor.execute { Photos.cleanup(this) }
+        ocrExecutor.execute { ai.prepare() }
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             "photo-cleanup", ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<PhotoCleanup>(6, TimeUnit.HOURS).build()
@@ -354,6 +356,7 @@ class MainActivity : AppCompatActivity() {
             }
             reads.sortByDescending { it.score }
             val top = reads.first()
+            var aiImg: Bitmap? = null
             // 2) zoom in on the label: crop to where the text is and enlarge, then read again
             if (top.score > 0) {
                 val r = turn(bmp, top.off)
@@ -375,16 +378,21 @@ class MainActivity : AppCompatActivity() {
                         if (k > 1.05) z = Bitmap.createScaledBitmap(z, (cw * k).toInt(), (ch * k).toInt(), true)
                         val t = Tasks.await(recognizer.process(InputImage.fromBitmap(z, 0)))
                         reads.add(0, Read(top.off, t, quality(t), z.width, z.height, true))
-                        z.recycle()
+                        aiImg = fitLong(z, 1536)
                     }
                 }
-                if (r !== bmp) r.recycle()
+                if (aiImg == null) aiImg = fitLong(r, 1536)
             }
             // send every useful reading; the app keeps the one that gives a name and address
             val best = reads.maxOf { it.score }
             val arr = reads.filter { it.score > 0 && it.score >= best * 0.3 }.take(4)
                 .joinToString(",", "[", "]") { linesJson(it.text, it.w, it.h, 0) }
-            js("RXN.onPhotoText(${q(id)},$arr,${SystemClock.elapsedRealtime() - t0})")
+            // Gemini Nano on the phone reads the receiver and sender from the upright label
+            val aiJson = if (ai.state == "ready") {
+                val ocr = reads.maxByOrNull { it.score }?.text?.text ?: ""
+                ai.read(aiImg, ocr) ?: "null"
+            } else "null"
+            js("RXN.onPhotoText(${q(id)},$arr,${SystemClock.elapsedRealtime() - t0},$aiJson)")
         } catch (e: Exception) {
             js("RXN.onPhotoError(${q(id)},${q(e.message ?: "read failed")})")
         }
@@ -854,6 +862,9 @@ class MainActivity : AppCompatActivity() {
         fun deletePhoto(id: String) {
             if (id.matches(Regex("[a-z0-9]+"))) File(Photos.dir(this@MainActivity), "$id.jpg").delete()
         }
+
+        @JavascriptInterface
+        fun aiState(): String = ai.state
 
         @JavascriptInterface
         fun deleteAllPhotos() {

@@ -65,9 +65,10 @@ const isoLabel = iso => { if (!iso) return ''; const d = fromDk(iso); return MO[
 const TPL0 = [
   { id: 't1', name: 'Pickup notice', subject: 'Package received notice', body: 'Hello {First name}, I have received {Box count} number of packages for you.\n\nFrom {From address}\n\nPlease pick it up from warehouse at your convenience' },
   { id: 't2', name: 'Partial delivery', subject: 'Part of your delivery has arrived', body: 'Hello {First name}, {Box count} of your packages arrived on {Date received}.\n\nFrom {From address}\n\nStill to come: {Missing pieces}\n\nYou can pick up what has arrived from the warehouse at your convenience' },
+  { id: 't4', name: 'Package details', subject: 'Package received notice', body: 'Hello {Full name},\n\nI have received {Box count} number of packages for you.\n\n{Box details}\n\nTotal weight: {Total weight}\n\nPlease pick it up from warehouse at your convenience' },
   { id: 't3', name: 'Pickup reminder', subject: 'Reminder: packages waiting for you', body: 'Hello {First name}, a reminder that {Box count} number of packages are still waiting for you in the warehouse.\n\nFrom {From address}\n\nPlease pick them up at your convenience' }];
-const FIELDS = [['First name', '#FFE8DD', '#9A3412'], ['Box count', '#E4EBFF', '#1D48C8'], ['From address', '#DDF4F2', '#0B6B66'], ['Date received', '#FDF0D2', '#7F5200'], ['Missing pieces', '#FCE3EC', '#AE2457']];
-const fillTpl = (t, ctx) => String(t || '').replace(/\{(First name|Box count|From address|Date received|Missing pieces)\}/g, (m, k) => ctx[k] == null ? m : ctx[k]);
+const FIELDS = [['First name', '#FFE8DD', '#9A3412'], ['Full name', '#FFE8DD', '#9A3412'], ['Box details', '#E4EBFF', '#1D48C8'], ['Total weight', '#EDECE6', '#45443F'], ['Box count', '#E4EBFF', '#1D48C8'], ['From address', '#DDF4F2', '#0B6B66'], ['Date received', '#FDF0D2', '#7F5200'], ['Missing pieces', '#FCE3EC', '#AE2457']];
+const fillTpl = (t, ctx) => String(t || '').replace(/\{(First name|Full name|Box details|Total weight|Box count|From address|Date received|Missing pieces)\}/g, (m, k) => ctx[k] == null ? m : ctx[k]);
 
 /* ---------------- storage ---------------- */
 const blank = () => ({ v: 1, review: [], camMode: 'photo', pieces: [], sets: [], cur: null, people: {}, templates: TPL0.map(t => Object.assign({}, t)), defaultTpl: 't1', sound: true, seq: 1 });
@@ -75,6 +76,7 @@ function load() { try { const s = JSON.parse(localStorage.getItem(KEY) || 'null'
 let DB = load();
 if (!Array.isArray(DB.review)) DB.review = [];
 if (!DB.camMode) DB.camMode = 'photo';
+if (!DB.tplV2) { DB.tplV2 = 1; if (!DB.templates.some(t => t.id === 't4')) { const t4 = TPL0.find(t => t.id === 't4'); if (t4) DB.templates.push(Object.assign({}, t4)); } }
 function save() { try { localStorage.setItem(KEY, JSON.stringify(DB)); } catch (e) { toast('Could not save — phone storage is full', 'bad'); } }
 const uid = p => p + Date.now().toString(36) + (DB.seq++).toString(36);
 
@@ -126,7 +128,7 @@ const buzz = () => { if (!DB.sound) { N && N.haptic && N.haptic(); return; } if 
 /* ---------------- UI state ---------------- */
 const UI = { tab: 'home', pages: [], sheet: null, drawer: false, logDay: null, q: '', pplQ: '', calMonth: null,
   ex: { period: 'day', off: 0, group: 'date', only: null }, armed: {}, mailTpl: null };
-const CAM = { mode: DB.camMode || 'photo', queue: 0, recent: [], canCapture: false, capturing: false, lastCap: 0, streak: 0, flash: 0, open: false, started: false, error: null, hasTorch: false, torch: false, frames: 0, ms: 0, pauseUntil: 0, last: null, result: null, resT: null, pausedBySystem: false, status: '' };
+const CAM = { ai: '', mode: DB.camMode || 'photo', queue: 0, recent: [], canCapture: false, capturing: false, lastCap: 0, streak: 0, flash: 0, open: false, started: false, error: null, hasTorch: false, torch: false, frames: 0, ms: 0, pauseUntil: 0, last: null, result: null, resT: null, pausedBySystem: false, status: '' };
 const top = () => UI.pages[UI.pages.length - 1] || null;
 function push(name, params) { UI.pages.push(Object.assign({ name }, params || {})); UI.drawer = false; UI.sheet = null; render(); }
 function pop() { UI.pages.pop(); render(); }
@@ -259,7 +261,32 @@ function takePhoto() {
   setTimeout(() => { if (CAM.open) updateCam(); }, 160);
 }
 function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 3); if (CAM.open) updateCam(); }
-function onPhotoText(id, frame) {
+/* Gemini Nano on the phone: its reading of the receiver and sender fills or corrects the text reading */
+const NOT_PERSON = /\b(LTD|LIMITED|INC|CORP|CORPORATION|COMPANY|CO\.|COMMUNICATIONS?|WAREHOUSE|RECEIVING|SHIPPING|DEPT|DEPARTMENT|LOGISTICS|SOLUTIONS|SERVICES|GROUP|NETWORK|CANADA|STREET|ST\.?|RD|ROAD|AVE|PL|PLACE|DR|DRIVE|BLVD|UNIT|SUITE|PUROLATOR|CANPAR|FEDEX|UPS|DHL|EXPRESS|GROUND)\b/i;
+const looksPerson = n => { n = String(n || '').trim(); const w = n.split(/\s+/).filter(Boolean);
+  return w.length >= 1 && w.length <= 4 && n.length >= 3 && !/\d/.test(n) && /^[A-Za-zÀ-ÿ'\-. ]+$/.test(n) && !NOT_PERSON.test(n); };
+const inText = (n, raw) => { const R = String(raw || '').toUpperCase(); const w = String(n).toUpperCase().split(/\s+/).filter(x => x.length >= 3); return w.length > 0 && w.filter(x => R.includes(x)).length >= Math.ceil(w.length / 2); };
+function mergeAI(f, a) {
+  if (!a || typeof a !== 'object') return f;
+  f = Object.assign({}, f); f.flags = (f.flags || []).slice();
+  const nm = String(a.to_name || '').trim(), known = nm && Object.values(DB.people).some(p => pkey(p.name) === pkey(tc(nm)));
+  if (looksPerson(nm)) {
+    const seen = inText(nm, f.raw) || known;
+    if (!f.person) { f.person = tc(nm); f.ai = true; if (!seen) f.flags.push('Name read by the on-phone AI — check it'); }
+    else if (pkey(f.person) !== pkey(tc(nm)) && seen) { f.person = tc(nm); f.ai = true; }   // AI saw the name in the right block
+  }
+  const fill = (k, v, fmt) => { v = String(v || '').trim(); if (!f[k] && v) { f[k] = fmt ? fmt(v) : v; f.ai = true; } };
+  fill('company', a.to_company, code); fill('toAddress', a.to_address, tcAddr);
+  fill('fromCompany', a.from_company || a.from_name, code); if (a.from_company) fill('fromName', looksPerson(a.from_name) ? a.from_name : '', tc);
+  fill('fromAddress', a.from_address, tcAddr);
+  if (!f.courier && a.courier) { const c = String(a.courier).trim(); if (/^[A-Za-z .&-]{2,20}$/.test(c)) f.courier = tc(c); }
+  const tk = String(a.tracking || '').replace(/\s+/g, ''); if (!f.tracking && /^[A-Z0-9-]{6,30}$/i.test(tk) && /\d{4}/.test(tk) && String(f.raw || '').replace(/\s+/g, '').toUpperCase().includes(tk.toUpperCase())) f.tracking = tk.toUpperCase();
+  const wt = String(a.weight || '').toUpperCase().match(/(\d+(?:\.\d+)?)\s*(LBS?|KG|KGS)\b/); if (!f.weight && wt) f.weight = wt[1] + ' ' + (wt[2].startsWith('K') ? 'KG' : 'LB');
+  const pc = parseInt(a.piece, 10), of = parseInt(a.of, 10);
+  if (!f.of && of >= 1 && of <= 999) { f.of = of; if (!f.piece && pc >= 1 && pc <= of) f.piece = pc; }
+  return f;
+}
+function onPhotoText(id, frame, ms, ai) {
   const meta = PH[id] || { takenAt: Date.now(), setId: null }; delete PH[id];
   // the phone sends several readings (turned, zoomed in); keep the one that gives the most of what a box needs
   const frames = Array.isArray(frame) ? frame : (frame ? [frame] : []);
@@ -268,10 +295,15 @@ function onPhotoText(id, frame) {
     const sc = (c.person ? 8 : 0) + (c.toAddress ? 4 : 0) + ((c.fromCompany || c.fromName) ? 3 : 0) + (c.fromAddress ? 2 : 0) + (c.tracking ? 2 : 0) + (c.of ? 1 : 0) + (c.courier ? 1 : 0);
     if (sc > fs) { f = c; fs = sc; } }
   if (!f) { const r = RX.parse('', 0); r.raw = ''; f = fromParse(r); }
+  f = mergeAI(f, ai);
   const toReview = reason => { DB.review.push({ id: uid('r'), photoId: id, takenAt: meta.takenAt, setId: meta.setId, f, reason }); save(); N && N.haptic && N.haptic();
     photoDone((f.person || 'Photo') + ' — needs review: ' + reason.charAt(0).toLowerCase() + reason.slice(1), 'warn');
     if (!CAM.open) toast('A photo needs review: ' + reason, 'warn', { label: 'Review', fn: () => push('review') }); render(); };
   if (!f.person && !f.tracking && !f.toAddress) return toReview('Couldn’t read the label');
+  if (f.person && f.person.trim().split(/\s+/).length < 2) {
+    const w = pkey(f.person), m = Object.values(DB.people).filter(p => pkey(p.name).split(' ').includes(w));
+    if (m.length === 1) f.person = m[0].name; else return toReview('Only one name read — add the first and last name');
+  }
   if (!f.person) return toReview('No TO person name read');
   if (!f.tracking && !f.toAddress) return toReview('No tracking number read');
   const multiKnown = f.tracking && DB.pieces.some(p => p.tracking === f.tracking && (p.of || 0) > 1 && p.piece);
@@ -298,7 +330,8 @@ window.RXN = {
   onStillError: m => { CAM.capturing = false; CAM.status = m === 'unavailable' ? 'This phone can’t take photos while scanning — live reading only' : 'Photo not readable — press the volume button to try again'; updateCam(); },
   volumeShutter: () => takePhoto(),
   onPhotoSaved: () => {},
-  onPhotoText: (id, frame) => onPhotoText(id, frame),
+  onPhotoText: (id, frame, ms, ai) => onPhotoText(id, frame, ms, ai),
+  onAiStatus: st => { CAM.ai = st; if (CAM.open) renderCam(); },
   onPhotoError: (id, m) => { delete PH[id]; photoDone('Photo failed: ' + m, 'warn'); },
   onCameraStarted: (hasTorch, canCapture, mode) => { if (mode) CAM.mode = mode; CAM.canCapture = canCapture !== false && !!(N && N.capture) && CAM.mode === 'live'; CAM.started = true; CAM.hasTorch = !!hasTorch; CAM.error = null; CAM.status = 'Point at a shipping label'; renderCam(); },
   onCameraError: code => { CAM.started = false; CAM.error = String(code || 'error'); renderCam(); },
@@ -480,7 +513,10 @@ function mailCtx(k, list) {
   const froms = Array.from(new Set(list.map(fromLine).filter(Boolean)));
   const sh = Array.from(new Set(list.map(p => p.tracking).filter(Boolean))).map(t => { const m = missingOf(t), a = list.find(p => p.tracking === t); return m.miss.length ? (a.courier ? a.courier + ' ' : '') + t + ', piece' + (m.miss.length > 1 ? 's ' : ' ') + rangeTxt(m.miss) + ' of ' + m.of : ''; }).filter(Boolean);
   const lastK = list.length ? dk(Math.max(...list.map(p => p.receivedAt))) : todayK();
-  return { 'First name': pname(k).split(' ')[0], 'Box count': String(list.length), 'From address': froms.length ? froms.join('\nFrom ') : '(sender not read)', 'Date received': dayLabel(lastK), 'Missing pieces': sh.length ? sh.join('; ') : 'nothing — everything has arrived' };
+  const lbs = list.map(p => { const m = String(p.weight || '').toUpperCase().match(/([\d.]+)\s*(LB|KG)/); return m ? +m[1] * (m[2] === 'KG' ? 2.20462 : 1) : null; });
+  const tw = lbs.some(x => x != null) ? (Math.round(lbs.reduce((a, b) => a + (b || 0), 0) * 10) / 10) + ' lb' + (lbs.some(x => x == null) ? ' (some boxes had no weight printed)' : '') : 'not printed';
+  const boxes = list.slice().sort((a, b) => a.receivedAt - b.receivedAt).map((p, i) => (i + 1) + '. ' + [p.courier, p.piece && p.of ? 'box ' + p.piece + ' of ' + p.of : '', p.weight ? p.weight.toLowerCase() : 'weight not printed', p.tracking ? 'tracking ' + p.tracking : ''].filter(Boolean).join(' · ') + '\n   From ' + (fromLine(p) || 'sender not read')).join('\n');
+  return { 'First name': pname(k).split(' ')[0], 'Full name': pname(k), 'Box details': boxes || '(no boxes)', 'Total weight': tw, 'Box count': String(list.length), 'From address': froms.length ? froms.join('\nFrom ') : '(sender not read)', 'Date received': dayLabel(lastK), 'Missing pieces': sh.length ? sh.join('; ') : 'nothing — everything has arrived' };
 }
 function mailList(pg) { return DB.pieces.filter(p => personKey(p) === pg.k && (pg.setId ? p.setId === pg.setId : dk(p.receivedAt) === pg.day)); }
 function pEmail(pg) {
@@ -493,6 +529,8 @@ function pEmail(pg) {
     <div class="row" style="justify-content:space-between;margin:2px 2px -4px"><span style="font-size:13px;font-weight:800;color:#45443F">Template</span><button class="btn sm" style="border:0;background:transparent;color:#9A3412" data-a="templates">Manage templates</button></div>
     <div class="pills">${DB.templates.map(t => `<button class="pill ${t.id === tp.id ? 'on' : ''}" data-a="pickTpl" data-x="${t.id}">${esc(t.name)}${t.id === DB.defaultTpl ? `<span style="font-size:10.5px;padding:2px 6px;border-radius:6px;background:${t.id === tp.id ? '#46C983' : '#DFF3E7'};color:${t.id === tp.id ? '#0E3B22' : '#146E3F'}">Default</span>` : ''}</button>`).join('')}
       <button class="pill" style="border-style:dashed;width:44px;justify-content:center" data-a="newTpl" aria-label="New template">${ic('plus', 20)}</button></div>
+    <div class="card" style="overflow:hidden"><div style="padding:10px 14px;background:#F7F6F2;border-bottom:1px solid #EFEDE8;font-size:12.5px;font-weight:800;color:#45443F">Received for ${esc(pname(k))} · ${plural(list.length, 'box', 'boxes')} · ${esc(ctx['Total weight'])}</div>
+      ${list.slice().sort((a, b) => a.receivedAt - b.receivedAt).map(p => `<button class="li" style="padding:10px 14px" data-a="box" data-x="${p.id}"><span class="grow"><b style="display:block;font-size:14.5px">${esc([p.courier, pieceTxt(p), p.weight || 'no weight'].filter(Boolean).join(' · '))}</b><span class="sub" style="display:block;white-space:normal;line-height:1.4">From ${esc(fromLine(p) || 'sender not read')}</span></span><span class="rt">${fmtTime(p.receivedAt)}</span></button>`).join('')}</div>
     <div class="card pad" style="padding:18px"><div class="mailbody">${esc(body)}</div><button class="btn sm soft" style="margin-top:12px" data-a="editTpl" data-x="${tp.id}">${ic('edit', 16)}Edit this template</button></div>
     <div class="row" style="gap:8px;flex-wrap:wrap"><span class="chip" style="height:30px;background:#E4EBFF;color:#1D48C8">${plural(list.length, 'box', 'boxes')}</span><span class="chip" style="height:30px;background:#EDECE6;color:#45443F">${pg.setId ? 'This delivery' : dayLabel(pg.day)}</span></div>
     <button class="btn pri" data-a="sendMail">${ic('mail', 22, '#fff')}Send email</button>
@@ -656,7 +694,7 @@ function renderCam() {
     <button class="cib" data-a="sound" aria-label="Sound">${ic(DB.sound ? 'sOn' : 'sOff', 22, DB.sound ? '#fff' : '#77766F')}</button></div>
     <div class="view ${CAM.started ? '' : 'nocam'}"><div class="corners"><i></i><i></i><i></i><i></i></div>
       <div class="modes"><button class="${CAM.mode === 'photo' ? 'on' : ''}" data-a="camMode" data-x="photo">Photo</button><button class="${CAM.mode === 'live' ? 'on' : ''}" data-a="camMode" data-x="live">Live scan</button></div>
-      ${CAM.started ? `<div class="hint" style="top:66px">${CAM.mode === 'photo' ? 'Fill the frame with the label · tap the button or press volume' : 'Any angle · volume button = sharp photo'}</div>` : ''}
+      ${CAM.started ? `<div class="hint" style="top:66px">${CAM.mode === 'photo' ? 'Fill the frame with the label · tap or press volume' + ({ ready: ' · AI reader on', downloading: ' · AI reader downloading…' }[CAM.ai || (N && N.aiState ? N.aiState() : '')] || '') : 'Any angle · volume button = sharp photo'}</div>` : ''}
       ${msg ? `<div class="msg">${msg}</div>` : (!CAM.started ? '<div class="msg"><b style="font-size:16px">Starting camera…</b></div>' : '')}
       <div id="camRes"></div></div>
     <div class="cbot"><div class="st"><i id="camDot"></i><span id="camSt" class="grow"></span><span id="camMs" style="font-size:12px;color:#A9A8A1"></span><button class="cbtn" id="camRev" style="height:34px;padding:0 10px;font-size:12.5px" data-a="camReview" hidden>Review</button></div>
@@ -864,6 +902,31 @@ const A = {
 function endSet(status) { const s = curSet(); if (!s) return; s.status = status; s.finishedAt = Date.now(); DB.cur = null; save(); UI.sheet = null; UI.armed = {}; UI.pages = [{ name: 'signoff', id: s.id }]; render(); }
 
 document.addEventListener('click', e => { if (CAM.open && CAM.started && N && N.focus && e.target.closest('#cam .view') && !e.target.closest('button')) { N.focus(e.clientX / window.innerWidth, e.clientY / window.innerHeight); CAM.status = 'Focusing…'; updateCam(); } }, true);
+/* long-press a logged box (log, people, delivery lists) → delete it */
+let LP = null, lpFired = 0;
+function boxMenu(id) {
+  const p = DB.pieces.find(x => x.id === id); if (!p) return;
+  N && N.haptic && N.haptic();
+  const o = document.createElement('div'); o.id = 'lpMenu';
+  o.style.cssText = 'position:fixed;inset:0;z-index:90;background:rgba(15,15,16,.45);display:flex;align-items:flex-end';
+  o.innerHTML = `<div style="width:100%;background:#fff;border-radius:24px 24px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px">
+    <b style="font-size:17px">${esc(who(p))}</b><span class="sub">${esc([p.courier, pieceTxt(p), fmtTime(p.receivedAt)].filter(Boolean).join(' · '))}</span>
+    <button class="btn danger" style="height:56px;font-size:16px" data-lp="del">${ic('trash', 20, '#9F1F4D')}Delete this box</button>
+    <button class="btn" style="height:52px" data-lp="open">Open details</button>
+    <button class="btn" style="height:52px;border:0;background:transparent" data-lp="x">Cancel</button></div>`;
+  o.addEventListener('click', e => { const b = e.target.closest('[data-lp]'); if (!b && e.target !== o) return; o.remove();
+    if (!b) return;
+    if (b.dataset.lp === 'open') A.box(id);
+    if (b.dataset.lp === 'del') { const i = DB.pieces.findIndex(x => x.id === id); if (i < 0) return; const [q] = DB.pieces.splice(i, 1); save(); render();
+      toast('Deleted ' + who(q) + ' · ' + pieceTxt(q), 'bad', { label: 'Undo', fn: () => { DB.pieces.splice(Math.min(i, DB.pieces.length), 0, q); save(); render(); toast('Restored', 'ok'); } }); } });
+  document.body.appendChild(o);
+}
+document.addEventListener('pointerdown', e => { const el = e.target.closest('[data-a="box"]'); if (!el) return; const x0 = e.clientX, y0 = e.clientY;
+  clearTimeout(LP && LP.t); LP = { x0, y0, t: setTimeout(() => { lpFired = Date.now(); LP = null; boxMenu(el.dataset.x); }, 550) }; });
+document.addEventListener('pointermove', e => { if (LP && Math.hypot(e.clientX - LP.x0, e.clientY - LP.y0) > 12) { clearTimeout(LP.t); LP = null; } });
+['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => { if (LP) { clearTimeout(LP.t); LP = null; } }));
+document.addEventListener('contextmenu', e => { if (e.target.closest('[data-a="box"]')) e.preventDefault(); });
+document.addEventListener('click', e => { if (Date.now() - lpFired < 700 && e.target.closest('[data-a="box"]')) { e.stopPropagation(); e.preventDefault(); } }, true);
 document.addEventListener('click', e => { const el = e.target.closest('[data-a]'); if (!el || el.disabled) return; const f = A[el.dataset.a]; if (f) { e.preventDefault(); f(el.dataset.x, el); } });
 document.addEventListener('input', e => { const k = e.target.dataset && e.target.dataset.in; if (!k) return;
   if (k === 'logQ') { UI.q = e.target.value; const b = $('#logBody'); if (b) b.innerHTML = logBody(); }

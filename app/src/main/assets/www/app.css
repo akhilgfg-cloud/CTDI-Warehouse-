@@ -188,3 +188,4 @@ textarea.in{height:auto;padding:12px 14px;line-height:1.5;resize:vertical}
 #cam .modes{position:absolute;top:14px;left:50%;transform:translateX(-50%);display:flex;gap:4px;padding:4px;border-radius:14px;background:rgba(15,15,16,.72);z-index:2}
 #cam .modes button{height:38px;padding:0 14px;border-radius:11px;border:0;background:transparent;color:#D9D7CF;font-size:13.5px;font-weight:800}
 #cam .modes button.on{background:#fff;color:#15161A}
+[data-a=box]{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
