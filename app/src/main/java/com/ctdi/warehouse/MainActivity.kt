@@ -303,7 +303,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Take a photo into the app's private folder; reading happens in the background queue. */
     private fun shoot(id: String, crop: DoubleArray) {
-        val cap = photoCapture
+        val cap = photoCapture ?: imageCapture   // live scan takes its automatic photos with the still camera
         if (cap == null) {
             js("RXN.onPhotoError(${q(id)},${q("camera not ready")})")
             return
@@ -564,7 +564,7 @@ class MainActivity : AppCompatActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (cameraOn && (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                if (mode == "photo") js("RXN.volumeShutter()") else captureStill()
+                js("RXN.volumeShutter()")
             }
             return true
         }

@@ -104,8 +104,10 @@ function findDup(f, setId, exceptId) { const g = Object.assign({}, f, { setId })
   return DB.pieces.find(p => p.id !== exceptId && (dupKey(p) === k || loose(p))) || null; }
 function trkLabel(raw, trk) { const u = String(raw || '').toUpperCase(); if (/WAY ?BILL/.test(u)) return 'Way Bill'; if (/\bPIN\b/.test(u)) return 'PIN'; if (/SHIPMENT/.test(u)) return 'Shipment'; if (/^1Z/.test(trk || '')) return 'Tracking'; return 'Tracking'; }
 /* a lone sender line is treated as the sender company */
+const JUNK_NAME = /\b(PAS|COUVRIR|COUVR|COVER|FRAGILE|HANDLE|CARE|SIDE|URGENT|PRIORITY|PRIORITAIRE|ENVELOPE|ENVELOPPE|PAK|EXPRESS|EXPEDITED|NOTE|REF|DATE|PIECES?|WEIGHT|POIDS|SIGNATURE|DELIVERY|LIVRAISON|PACKING|SLIP|INSIDE|KEEP|DRY|THIS|DO|NOT|NE|LE|LA|DE|DES|POUR|AVEC)\b/i;
 function fromParse(f) {
   const o = fromParse0(f);
+  if (o.person && JUNK_NAME.test(o.person)) o.person = '';
   const fromTxt = (o.fromName + ' ' + o.fromCompany + ' ' + o.fromAddress).toUpperCase(), street = (o.toAddress.split(',')[0] || '').toUpperCase();
   if ((o.person && fromTxt.includes(o.person.toUpperCase())) || (street.length > 6 && fromTxt.includes(street))) { o.fromName = ''; o.fromCompany = ''; o.fromAddress = ''; o.fromPhone = ''; }
   return o;
@@ -180,6 +182,7 @@ function cropToView(frame) {
   return keep.length >= 3 ? Object.assign({}, frame, { lines: keep }) : frame;
 }
 const meanConf = frame => { const L = (frame && frame.lines) || []; const c = L.filter(x => typeof x.c === 'number'); return c.length ? c.reduce((a, x) => a + x.c, 0) / c.length : 0; };
+let lastShot = { k: '', t: 0 };
 function onFrame(frame, ms) {
   if (!CAM.open || !CAM.started) return;
   CAM.frames++; CAM.ms = ms || 0;
@@ -191,41 +194,19 @@ function onFrame(frame, ms) {
   const f = fromParse(r);
   CAM.last = f;
   for (const [k, c] of pend) if (now - c.t > 8000) pend.delete(k);
-  if (!f.tracking && !f.person) { const looks = frame.lines && frame.lines.length >= 4 && /\b(TO|FROM|SHIP|PIECE|PCS|WAY ?BILL|TRACKING|SHIPMENT)\b/i.test(text); CAM.streak = looks ? CAM.streak + 1 : 0;
-    if (looks && CAM.canCapture && N && N.capture && !CAM.capturing && CAM.streak >= 2 && now - CAM.lastCap > 3000) { CAM.lastCap = now; CAM.streak = 0; N.capture(); }
-    CAM.status = text.trim() ? 'Reading… hold the label in the frame' : 'Point at a shipping label'; updateCam(); return; }
-  const shipLogged = f.tracking ? DB.pieces.filter(p => p.tracking === f.tracking) : [];
-  const shipMulti = shipLogged.some(p => (p.of || 0) > 1) || (f.of || 0) > 1;
-  if (f.tracking && (f.piece || (shipLogged.length && !shipMulti))) {
-    const set = curSet(); const ex = findDup(f, set ? set.id : '-');
-    if (ex) {
-      const k = dupKey(ex);
-      if (lastLogged && lastLogged.k === k && now - lastLogged.t < 7000) { CAM.status = 'Logged — move to the next box'; CAM.streak = 0; updateCam(); return; }
-      if (dupQuiet[k] && now - dupQuiet[k] < 6000) return;
-      dupQuiet[k] = now; buzz(); showDup(ex); CAM.pauseUntil = now + 1200; return;
-    }
+  // Live scan never logs from the video. When a label is steady in the frame it takes a photo automatically,
+  // and the photo is read the same way as Photo mode (all angles, zoomed in, and the on-phone AI).
+  const looks = !!(f.tracking || f.person || (frame.lines && frame.lines.length >= 4 && /\b(TO|FROM|SHIP|PIECE|PCS|WAY ?BILL|TRACKING|SHIPMENT|PIN)\b/i.test(text)));
+  if (f.tracking) {   // a tracking number we already logged: buzz straight away, no photo needed
+    const set = curSet(), ex = findDup(f, set ? set.id : '-');
+    if (ex && (ex.of || 1) === 1) { const kk = dupKey(ex); if (!(dupQuiet[kk] && now - dupQuiet[kk] < 8000) && !(lastShot.k === 'T' + f.tracking && now - lastShot.t < 20000)) { dupQuiet[kk] = now; buzz(); photoDone('Already logged: ' + who(ex) + ' · ' + pieceTxt(ex), 'dup'); } return; }
   }
-  const key = f.tracking ? 'T' + f.tracking + '#' + (f.piece || '') : 'P' + pkey(f.person);
-  let c = pend.get(key); if (!c) { c = { hits: 0, m: {}, t: now }; pend.set(key, c); }
-  c.hits++; c.t = now; c.m = mergeF(c.m, f); lastCand = c;
-  const m = c.m;
-  let go = false;
-  const sure = conf >= 0.8 && !!m.toAddress;                                                  // a clear, confident read logs on the first frame
-  if (m.tracking && m.person && (m.piece || m.of) && (sure || c.hits >= 2)) go = true;
-  // a box with no piece number is only logged from video on phones that can't take stills; otherwise the sharp photo decides
-  else if (!CAM.canCapture && m.tracking && m.person && !m.piece && !shipMulti && c.hits >= (sure ? 2 : 3)) go = true;
-  if (go) {
-    pend.delete(key); lastCand = null;
-    const p = commit(m, 'camera');
-    if (p) lastLogged = { k: dupKey(p), t: now };
-    CAM.pauseUntil = now + (p ? 1500 : 1200);
-  } else {
-    CAM.status = !m.person ? 'Reading… no TO person name yet' : !m.tracking ? 'Reading… no tracking number yet' : 'Reading… confirming';
-    // not sure from the video: take a sharp still photo by itself (once the label has been in view for 2 frames)
-    CAM.streak++;
-    if (CAM.canCapture && N && N.capture && !CAM.capturing && CAM.streak >= 2 && now - CAM.lastCap > 3000) { CAM.lastCap = now; CAM.streak = 0; N.capture(); }
+  CAM.streak = looks ? CAM.streak + 1 : 0;
+  const key = f.tracking ? 'T' + f.tracking : f.person ? 'P' + pkey(f.person) : 'X';
+  if (looks && CAM.streak >= 2 && now - lastShot.t > 3000 && !(key !== 'X' && key === lastShot.k && now - lastShot.t < 20000)) {
+    lastShot = { k: key, t: now }; CAM.streak = 0; takePhoto(); return;
   }
-  updateCam();
+  CAM.status = looks ? 'Label found — hold steady' : (text.trim() ? 'Reading… hold the label in the frame' : 'Point at a shipping label'); updateCam();
 }
 function onStill(frame) {
   CAM.capturing = false;
@@ -250,19 +231,19 @@ function onStill(frame) {
 /* ---------------- photo mode: click, next, read in the background ---------------- */
 const PH = {};
 function takePhoto() {
-  if (!CAM.open || !CAM.started || CAM.mode !== 'photo' || !N || !N.takePhoto) return;
+  if (!CAM.open || !CAM.started || !N || !N.takePhoto) return;
   const v = document.querySelector('#cam .view'); if (!v) return;
   const r = v.getBoundingClientRect(), W = window.innerWidth, H = window.innerHeight;
   const set = ensureSet();
   const id = N.takePhoto(r.left / W, r.top / H, r.right / W, r.bottom / H);
   PH[id] = { takenAt: Date.now(), setId: set.id };
   CAM.queue++; CAM.flash = Date.now(); N.haptic && N.haptic();
-  CAM.status = 'Photo taken — point at the next box'; updateCam();
+  CAM.status = CAM.mode === 'live' ? 'Photo taken automatically — reading' : 'Photo taken — point at the next box'; updateCam();
   setTimeout(() => { if (CAM.open) updateCam(); }, 160);
 }
 function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 3); if (CAM.open) updateCam(); }
 /* Gemini Nano on the phone: its reading of the receiver and sender fills or corrects the text reading */
-const NOT_PERSON = /\b(LTD|LIMITED|INC|CORP|CORPORATION|COMPANY|CO\.|COMMUNICATIONS?|WAREHOUSE|RECEIVING|SHIPPING|DEPT|DEPARTMENT|LOGISTICS|SOLUTIONS|SERVICES|GROUP|NETWORK|CANADA|STREET|ST\.?|RD|ROAD|AVE|PL|PLACE|DR|DRIVE|BLVD|UNIT|SUITE|PUROLATOR|CANPAR|FEDEX|UPS|DHL|EXPRESS|GROUND)\b/i;
+const NOT_PERSON = /\b(PAS|COUVRIR|COVER|FRAGILE|HANDLE|ENVELOPE|ENVELOPPE|PAK|NOTE|LTD|LIMITED|INC|CORP|CORPORATION|COMPANY|CO\.|COMMUNICATIONS?|WAREHOUSE|RECEIVING|SHIPPING|DEPT|DEPARTMENT|LOGISTICS|SOLUTIONS|SERVICES|GROUP|NETWORK|CANADA|STREET|ST\.?|RD|ROAD|AVE|PL|PLACE|DR|DRIVE|BLVD|UNIT|SUITE|PUROLATOR|CANPAR|FEDEX|UPS|DHL|EXPRESS|GROUND)\b/i;
 const looksPerson = n => { n = String(n || '').trim(); const w = n.split(/\s+/).filter(Boolean);
   return w.length >= 1 && w.length <= 4 && n.length >= 3 && !/\d/.test(n) && /^[A-Za-zÀ-ÿ'\-. ]+$/.test(n) && !NOT_PERSON.test(n); };
 const inText = (n, raw) => { const R = String(raw || '').toUpperCase(); const w = String(n).toUpperCase().split(/\s+/).filter(x => x.length >= 3); return w.length > 0 && w.filter(x => R.includes(x)).length >= Math.ceil(w.length / 2); };
@@ -694,20 +675,20 @@ function renderCam() {
     <button class="cib" data-a="sound" aria-label="Sound">${ic(DB.sound ? 'sOn' : 'sOff', 22, DB.sound ? '#fff' : '#77766F')}</button></div>
     <div class="view ${CAM.started ? '' : 'nocam'}"><div class="corners"><i></i><i></i><i></i><i></i></div>
       <div class="modes"><button class="${CAM.mode === 'photo' ? 'on' : ''}" data-a="camMode" data-x="photo">Photo</button><button class="${CAM.mode === 'live' ? 'on' : ''}" data-a="camMode" data-x="live">Live scan</button></div>
-      ${CAM.started ? `<div class="hint" style="top:66px">${CAM.mode === 'photo' ? 'Fill the frame with the label · tap or press volume' + ({ ready: ' · AI reader on', downloading: ' · AI reader downloading…' }[CAM.ai || (N && N.aiState ? N.aiState() : '')] || '') : 'Any angle · volume button = sharp photo'}</div>` : ''}
+      ${CAM.started ? `<div class="hint" style="top:66px">${CAM.mode === 'photo' ? 'Fill the frame with the label · tap or press volume' + ({ ready: ' · AI reader on', downloading: ' · AI reader downloading…' }[CAM.ai || (N && N.aiState ? N.aiState() : '')] || '') : 'Point at a label — photos are taken by themselves' + ({ ready: ' · AI reader on', downloading: ' · AI downloading…' }[CAM.ai || (N && N.aiState ? N.aiState() : '')] || '')}</div>` : ''}
       ${msg ? `<div class="msg">${msg}</div>` : (!CAM.started ? '<div class="msg"><b style="font-size:16px">Starting camera…</b></div>' : '')}
       <div id="camRes"></div></div>
     <div class="cbot"><div class="st"><i id="camDot"></i><span id="camSt" class="grow"></span><span id="camMs" style="font-size:12px;color:#A9A8A1"></span><button class="cbtn" id="camRev" style="height:34px;padding:0 10px;font-size:12.5px" data-a="camReview" hidden>Review</button></div>
       <div class="fgrid" id="camF"></div>
-      <div class="row" style="gap:10px"><button class="cbtn" data-a="gallery">${ic('img', 19, '#fff')}Gallery</button><span class="grow" style="display:flex;justify-content:center"><button class="shutter" data-a="shutter" aria-label="Take a photo of the label" ${CAM.started && (CAM.mode === 'photo' || CAM.canCapture) ? '' : 'disabled'}><i></i></button></span>
+      <div class="row" style="gap:10px"><button class="cbtn" data-a="gallery">${ic('img', 19, '#fff')}Gallery</button><span class="grow" style="display:flex;justify-content:center"><button class="shutter" data-a="shutter" aria-label="Take a photo of the label" ${CAM.started ? '' : 'disabled'}><i></i></button></span>
         ${CAM.hasTorch ? `<button class="cib" style="width:46px;height:46px;border-radius:15px;background:${CAM.torch ? '#F2A10C' : '#2A2B30'}" data-a="torch" aria-label="Torch">${ic('bolt', 20, CAM.torch ? '#15161A' : '#fff')}</button>` : ''}</div></div>`;
   updateCam();
 }
 function updateCam() {
   if (!CAM.open || !$('#camSt')) return;
   const f = CAM.last;
-  const photo = CAM.mode === 'photo';
-  $('#camSt').textContent = photo && CAM.started ? (CAM.queue ? 'Reading ' + plural(CAM.queue, 'photo') + '… keep going' : (CAM.recent.length ? 'Ready for the next box' : 'Point at a label and take a photo')) : CAM.result ? (CAM.result.kind === 'ok' ? 'Read and logged' : 'Duplicate — already logged, no new entry') : (CAM.started ? CAM.status : (CAM.error ? 'Camera not running' : 'Starting camera…'));
+  const photo = true, live = CAM.mode === 'live';
+  $('#camSt').textContent = photo && CAM.started ? (CAM.queue ? 'Reading ' + plural(CAM.queue, 'photo') + '… keep going' : live ? CAM.status : (CAM.recent.length ? 'Ready for the next box' : 'Point at a label and take a photo')) : CAM.result ? (CAM.result.kind === 'ok' ? 'Read and logged' : 'Duplicate — already logged, no new entry') : (CAM.started ? CAM.status : (CAM.error ? 'Camera not running' : 'Starting camera…'));
   $('#camDot').style.background = CAM.result ? (CAM.result.kind === 'ok' ? '#46C983' : '#F2B53A') : '#FF7A45';
   $('#camMs').textContent = CAM.started && CAM.ms ? (CAM.ms / 1000).toFixed(1) + ' s' : '';
   const fl = [['To', f && f.person], ['Courier', f && f.courier], [f && f.trkLabel ? f.trkLabel + ' (printed)' : 'Tracking (printed)', f && f.tracking], ['Piece', f && f.piece ? f.piece + (f.of ? ' of ' + f.of : '') : '']];
@@ -829,7 +810,7 @@ const A = {
   scan: () => openCamera(), camClose: () => closeCamera(), camRetry: () => { CAM.error = null; CAM.status = 'Starting camera…'; renderCam(); N && N.startCamera(CAM.mode); },
   camMode: x => { if (x === CAM.mode) return; DB.camMode = x; save(); CAM.mode = x; CAM.started = false; CAM.status = 'Starting camera…'; pend.clear(); lastCand = null; renderCam(); N && N.startCamera(x); },
   appSettings: () => N && N.openAppSettings(), torch: () => { CAM.torch = !CAM.torch; N && N.torch(CAM.torch); renderCam(); },
-  shutter: () => { if (CAM.mode === 'photo') takePhoto(); else if (N && N.capture) N.capture(); },
+  shutter: () => takePhoto(),
   gallery: () => { if (N) N.pickImage(); else toast('Gallery needs the Android app', 'warn'); },
   camReview: () => { if (!lastCand) return; const d = lastCand.m; closeCamera(); openSheet(d.person ? 'review' : 'review', { draft: d }); },
   logToday: () => { UI.tab = 'log'; UI.logDay = todayK(); UI.q = ''; render(); },
