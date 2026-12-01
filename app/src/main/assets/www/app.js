@@ -105,8 +105,20 @@ function findDup(f, setId, exceptId) { const g = Object.assign({}, f, { setId })
 function trkLabel(raw, trk) { const u = String(raw || '').toUpperCase(); if (/WAY ?BILL/.test(u)) return 'Way Bill'; if (/\bPIN\b/.test(u)) return 'PIN'; if (/SHIPMENT/.test(u)) return 'Shipment'; if (/^1Z/.test(trk || '')) return 'Tracking'; return 'Tracking'; }
 /* a lone sender line is treated as the sender company */
 const JUNK_NAME = /\b(PAS|COUVRIR|COUVR|COVER|FRAGILE|HANDLE|CARE|SIDE|URGENT|PRIORITY|PRIORITAIRE|ENVELOPE|ENVELOPPE|PAK|EXPRESS|EXPEDITED|NOTE|REF|DATE|PIECES?|WEIGHT|POIDS|SIGNATURE|DELIVERY|LIVRAISON|PACKING|SLIP|INSIDE|KEEP|DRY|THIS|DO|NOT|NE|LE|LA|DE|DES|POUR|AVEC)\b/i;
+const HEAD_RE = /^\s*(?:T[O0]\s*[\/|I1l]?\s*[AÀ]|T[O0]IA|SHIP\s*T[O0]|FR[O0]M\s*[\/|I1l]?\s*DE|FR[O0]MIDE|SHIP\s*FR[O0]M|T[O0]|FR[O0]M)\b[\s:.\-]*/i;
+const unhead = v => String(v || '').replace(HEAD_RE, '').trim();
+/* the sender can never be the receiver: drop sender details that repeat the receiver's name or street */
+function cleanSender(o) {
+  ['person', 'company', 'fromName', 'fromCompany'].forEach(k => { if (o[k]) o[k] = unhead(o[k]); });
+  const nm = pkey(o.person || ''), street = (String(o.toAddress || '').split(',')[0] || '').toUpperCase().replace(/\s+/g, ' ').trim();
+  const fromTxt = (o.fromName + ' ' + o.fromCompany + ' ' + o.fromAddress).toUpperCase();
+  const hasName = nm && nm.split(' ').length >= 2 && pkey(fromTxt).includes(nm);
+  if (hasName || (street.length > 6 && fromTxt.replace(/\s+/g, ' ').includes(street))) { o.fromName = ''; o.fromCompany = ''; o.fromAddress = ''; o.fromPhone = ''; o.senderDropped = true; }
+  return o;
+}
 function fromParse(f) {
   const o = fromParse0(f);
+  ['person', 'company', 'fromName', 'fromCompany'].forEach(k => { if (o[k]) o[k] = unhead(o[k]); });
   if (o.person && JUNK_NAME.test(o.person)) o.person = '';
   const fromTxt = (o.fromName + ' ' + o.fromCompany + ' ' + o.fromAddress).toUpperCase(), street = (o.toAddress.split(',')[0] || '').toUpperCase();
   if ((o.person && fromTxt.includes(o.person.toUpperCase())) || (street.length > 6 && fromTxt.includes(street))) { o.fromName = ''; o.fromCompany = ''; o.fromAddress = ''; o.fromPhone = ''; }
@@ -156,6 +168,11 @@ function commit(f, source, opt) {
   const ex = findDup(f, set.id);
   if (ex) { buzz(); showDup(ex); return null; }
   const p = Object.assign({ id: uid('p'), setId: set.id, receivedAt: opt.receivedAt || Date.now(), source, photoId: opt.photoId || null }, f);
+  // pieces of one shipment share the same sender: fill gaps both ways
+  if (p.tracking) { const sib = DB.pieces.filter(x => x.tracking === p.tracking);
+    const src = sib.find(x => x.fromCompany || x.fromAddress);
+    if (!p.fromCompany && !p.fromAddress && src) ['fromName', 'fromCompany', 'fromAddress', 'fromPhone'].forEach(k => { p[k] = src[k] || ''; });
+    if (p.fromCompany || p.fromAddress) sib.forEach(x => { if (!x.fromCompany && !x.fromAddress) ['fromName', 'fromCompany', 'fromAddress', 'fromPhone'].forEach(k => { x[k] = p[k] || ''; }); }); }
   DB.pieces.push(p); ensurePerson(p); save();
   beep();                                                                  // the scanner beep, right in the success path
   if (CAM.open && CAM.mode !== 'photo') camResult('ok', p);
@@ -241,14 +258,14 @@ function takePhoto() {
   CAM.status = CAM.mode === 'live' ? 'Photo taken automatically — reading' : 'Photo taken — point at the next box'; updateCam();
   setTimeout(() => { if (CAM.open) updateCam(); }, 160);
 }
-function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 3); if (CAM.open) updateCam(); }
+function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 5); if (CAM.open) updateCam(); }
 /* Gemini Nano on the phone: its reading of the receiver and sender fills or corrects the text reading */
 const NOT_PERSON = /\b(PAS|COUVRIR|COVER|FRAGILE|HANDLE|ENVELOPE|ENVELOPPE|PAK|NOTE|LTD|LIMITED|INC|CORP|CORPORATION|COMPANY|CO\.|COMMUNICATIONS?|WAREHOUSE|RECEIVING|SHIPPING|DEPT|DEPARTMENT|LOGISTICS|SOLUTIONS|SERVICES|GROUP|NETWORK|CANADA|STREET|ST\.?|RD|ROAD|AVE|PL|PLACE|DR|DRIVE|BLVD|UNIT|SUITE|PUROLATOR|CANPAR|FEDEX|UPS|DHL|EXPRESS|GROUND)\b/i;
 const looksPerson = n => { n = String(n || '').trim(); const w = n.split(/\s+/).filter(Boolean);
   return w.length >= 1 && w.length <= 4 && n.length >= 3 && !/\d/.test(n) && /^[A-Za-zÀ-ÿ'\-. ]+$/.test(n) && !NOT_PERSON.test(n); };
 const inText = (n, raw) => { const R = String(raw || '').toUpperCase(); const w = String(n).toUpperCase().split(/\s+/).filter(x => x.length >= 3); return w.length > 0 && w.filter(x => R.includes(x)).length >= Math.ceil(w.length / 2); };
 function mergeAI(f, a) {
-  if (!a || typeof a !== 'object') return f;
+  if (!a || typeof a !== 'object') return cleanSender(Object.assign({}, f));
   f = Object.assign({}, f); f.flags = (f.flags || []).slice();
   const nm = String(a.to_name || '').trim(), known = nm && Object.values(DB.people).some(p => pkey(p.name) === pkey(tc(nm)));
   if (looksPerson(nm)) {
@@ -258,14 +275,18 @@ function mergeAI(f, a) {
   }
   const fill = (k, v, fmt) => { v = String(v || '').trim(); if (!f[k] && v) { f[k] = fmt ? fmt(v) : v; f.ai = true; } };
   fill('company', a.to_company, code); fill('toAddress', a.to_address, tcAddr);
-  fill('fromCompany', a.from_company || a.from_name, code); if (a.from_company) fill('fromName', looksPerson(a.from_name) ? a.from_name : '', tc);
+  const aiFromTxt = pkey([a.from_name, a.from_company, a.from_address].join(' ')), rk = pkey(f.person || a.to_name || '');
+  const aiStreet = (String(a.to_address || f.toAddress || '').split(',')[0] || '').toUpperCase().trim();
+  const senderIsReceiver = (rk && rk.split(' ').length >= 2 && aiFromTxt.includes(rk)) || (aiStreet.length > 6 && String(a.from_address || '').toUpperCase().includes(aiStreet));
+  if (senderIsReceiver) { a = Object.assign({}, a, { from_name: '', from_company: '', from_address: '' }); }
+  fill('fromCompany', unhead(a.from_company || a.from_name), code); if (a.from_company) fill('fromName', looksPerson(a.from_name) ? a.from_name : '', tc);
   fill('fromAddress', a.from_address, tcAddr);
   if (!f.courier && a.courier) { const c = String(a.courier).trim(); if (/^[A-Za-z .&-]{2,20}$/.test(c)) f.courier = tc(c); }
   const tk = String(a.tracking || '').replace(/\s+/g, ''); if (!f.tracking && /^[A-Z0-9-]{6,30}$/i.test(tk) && /\d{4}/.test(tk) && String(f.raw || '').replace(/\s+/g, '').toUpperCase().includes(tk.toUpperCase())) f.tracking = tk.toUpperCase();
   const wt = String(a.weight || '').toUpperCase().match(/(\d+(?:\.\d+)?)\s*(LBS?|KG|KGS)\b/); if (!f.weight && wt) f.weight = wt[1] + ' ' + (wt[2].startsWith('K') ? 'KG' : 'LB');
   const pc = parseInt(a.piece, 10), of = parseInt(a.of, 10);
   if (!f.of && of >= 1 && of <= 999) { f.of = of; if (!f.piece && pc >= 1 && pc <= of) f.piece = pc; }
-  return f;
+  return cleanSender(f);
 }
 function onPhotoText(id, frame, ms, ai) {
   const meta = PH[id] || { takenAt: Date.now(), setId: null }; delete PH[id];
