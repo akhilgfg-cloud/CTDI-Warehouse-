@@ -579,6 +579,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun readImage(uri: Uri) {
+        // gallery photos go through the same reader as camera photos: all angles, zoomed in, and the on-phone AI
+        try {
+            val id = "ph" + System.currentTimeMillis().toString(36) + (0..999).random().toString(36)
+            val f = File(Photos.dir(this), "$id.jpg")
+            contentResolver.openInputStream(uri)?.use { inp -> f.outputStream().use { inp.copyTo(it) } } ?: throw IllegalStateException("could not open the photo")
+            js("RXN.onGalleryPhoto(${q(id)})")
+            ocrExecutor.execute { processPhoto(id, f, DoubleArray(0), 0, 0) }
+            return
+        } catch (e: Exception) {
+            // fall back to the simple reader below
+        }
         try {
             val bmp = decodeSampled(uri, 2200) ?: throw IllegalStateException("could not open the photo")
             val t0 = SystemClock.elapsedRealtime()

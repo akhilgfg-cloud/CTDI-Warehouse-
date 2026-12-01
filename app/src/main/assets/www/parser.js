@@ -235,6 +235,12 @@ function byBlocks(L){
       if(gap>-0.5*hh&&gap<4*hh&&(ov>0||Math.abs(b.l-h.l)<3*hh)&&gap<bd){bd=gap;best=b;}}
     if(best){best.ls=h.ls.concat(best.ls);best.tp=Math.min(best.tp,h.tp);best.l=Math.min(best.l,h.l);h.ls=[];}}
   for(let i=B.length-1;i>=0;i--)if(!B[i].ls.length)B.splice(i,1);
+  // text printed directly under a block, starting at the same left edge (e.g. a bigger "CITY, PROV / POSTAL" line), continues that block
+  for(let again=true;again;){again=false;
+    for(const a of B){if(!a.ls.length)continue;const lh=(a.b-a.tp)/Math.max(1,a.ls.length);
+      for(const c of B){if(c===a||!c.ls.length)continue;const gap=c.tp-a.b;
+        if(gap>-0.3*lh&&gap<1.3*lh&&Math.abs(c.l-a.l)<1.5*lh&&Math.min(a.r,c.r)-Math.max(a.l,c.l)>0){a.ls=a.ls.concat(c.ls);a.b=Math.max(a.b,c.b);a.r=Math.max(a.r,c.r);c.ls=[];again=true;}}}
+    for(let i=B.length-1;i>=0;i--)if(!B[i].ls.length)B.splice(i,1);}
   B.sort((a,b)=>a.tp-b.tp);
   for(let k=0;k<B.length;k++)for(let i=0;i<B.length-1;i++){const a=B[i],b=B[i+1];const ov=Math.min(a.b,b.b)-Math.max(a.tp,b.tp);if(ov>0.4*Math.min(a.b-a.tp,b.b-b.tp)&&b.l<a.l){B[i]=b;B[i+1]=a;}}
   return B.map(b=>b.ls.map(x=>x.t).join('\n')).join('\n§BLK\n');

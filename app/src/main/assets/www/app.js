@@ -258,7 +258,7 @@ function takePhoto() {
   CAM.status = CAM.mode === 'live' ? 'Photo taken automatically — reading' : 'Photo taken — point at the next box'; updateCam();
   setTimeout(() => { if (CAM.open) updateCam(); }, 160);
 }
-function photoDone(line, kind) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, t: Date.now() }); CAM.recent = CAM.recent.slice(0, 5); if (CAM.open) updateCam(); }
+function photoDone(line, kind, id) { CAM.queue = Math.max(0, CAM.queue - 1); CAM.recent.unshift({ line, kind, id: id || '', t: Date.now() }); CAM.recent = CAM.recent.slice(0, 5); if (CAM.open) updateCam(); }
 /* Gemini Nano on the phone: its reading of the receiver and sender fills or corrects the text reading */
 const NOT_PERSON = /\b(PAS|COUVRIR|COVER|FRAGILE|HANDLE|ENVELOPE|ENVELOPPE|PAK|NOTE|LTD|LIMITED|INC|CORP|CORPORATION|COMPANY|CO\.|COMMUNICATIONS?|WAREHOUSE|RECEIVING|SHIPPING|DEPT|DEPARTMENT|LOGISTICS|SOLUTIONS|SERVICES|GROUP|NETWORK|CANADA|STREET|ST\.?|RD|ROAD|AVE|PL|PLACE|DR|DRIVE|BLVD|UNIT|SUITE|PUROLATOR|CANPAR|FEDEX|UPS|DHL|EXPRESS|GROUND)\b/i;
 const looksPerson = n => { n = String(n || '').trim(); const w = n.split(/\s+/).filter(Boolean);
@@ -312,7 +312,7 @@ function onPhotoText(id, frame, ms, ai) {
   if (!f.piece && !f.of && multiKnown) return toReview('Piece number not clear');
   let logged = null;
   commit(f, 'photo', { receivedAt: meta.takenAt, setId: meta.setId, photoId: id, onLogged: p => { logged = p; } });
-  if (logged) photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged) + ((logged.fromCompany || logged.fromName) ? ' · from ' + (logged.fromCompany || logged.fromName) : ''), 'ok');
+  if (logged) photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged) + ((logged.fromCompany || logged.fromName) ? ' · from ' + (logged.fromCompany || logged.fromName) : ''), 'ok', logged.id);
   else { const ex = findDup(f, meta.setId || '-'); photoDone('Already logged: ' + who(f) + (ex ? ' · ' + pieceTxt(ex) : ''), 'dup'); }
 }
 function camResult(kind, p) { CAM.result = { kind, name: who(p), sub: kind === 'ok' ? pieceTxt(p) + (p.courier ? ' · ' + p.courier : '') : pieceTxt(p) + ' · logged at ' + fmtTime(p.receivedAt) }; clearTimeout(CAM.resT); CAM.resT = setTimeout(() => { CAM.result = null; updateCam(); }, 1800); updateCam(); }
@@ -339,6 +339,7 @@ window.RXN = {
   onCameraError: code => { CAM.started = false; CAM.error = String(code || 'error'); renderCam(); },
   onCameraPaused: () => { if (CAM.open) { CAM.started = false; CAM.pausedBySystem = true; } },
   onResume: () => { if (CAM.open && CAM.pausedBySystem && N) { CAM.pausedBySystem = false; CAM.status = 'Starting camera…'; renderCam(); N.startCamera(CAM.mode); } },
+  onGalleryPhoto: id => { PH[id] = { takenAt: Date.now(), setId: ensureSet().id }; CAM.queue++; if (CAM.open) { CAM.status = 'Reading the gallery photo…'; updateCam(); } else toast('Reading the photo…', 'ok'); },
   onImageText: (frame, ms) => { const text = RX.layout(frame); const r = RX.parse(text, 0); r.raw = text; const f = fromParse(r);
     if (!f.person && !f.tracking) { openSheet('review', { draft: f, nothing: true }); return; } commit(f, 'photo'); },
   onImageCancelled: () => {}, onImageError: m => toast('Could not read that photo: ' + m, 'bad'),
@@ -414,7 +415,7 @@ function groupsHtml(list, mailDayK) {
     const ps = g[k], email = pemail(k), comp = ps.find(p => p.company);
     const sh = {}; ps.forEach(p => { (sh[shipKey(p)] = sh[shipKey(p)] || []).push(p); });
     const lastK = dk(Math.max(...ps.map(p => p.receivedAt)));
-    return `<div class="card" style="overflow:hidden"><div class="row" style="padding:14px">${avatar(pname(k), 46)}<span class="grow"><span class="row" style="gap:8px"><span class="h3 ell">${esc(pname(k))}</span><span class="badge">${ps.length}</span></span><span class="sub ell" style="display:block">${esc(comp ? comp.company : 'No company on label')}</span></span>
+    return `<div class="card" style="overflow:hidden" data-lpids="${ps.map(p => p.id).join(',')}"><div class="row" style="padding:14px">${avatar(pname(k), 46)}<span class="grow"><span class="row" style="gap:8px"><span class="h3 ell">${esc(pname(k))}</span><span class="badge">${ps.length}</span></span><span class="sub ell" style="display:block">${esc(comp ? comp.company : 'No company on label')}</span></span>
       <button class="btn sm" style="border:0;background:#DDF4F2;color:#0B6B66" data-a="mail" data-x="${esc(k)}" data-y="${mailDayK || lastK}">${ic('mail', 18)}Email</button></div>
       ${Object.keys(sh).map(s => { const l = sh[s].sort((a, b) => (a.piece || 0) - (b.piece || 0)), a = l[0], mo = missingOf(a.tracking);
         return `<div class="ship"><div class="row" style="gap:8px">${cchip(a.courier)}<span class="m ell" style="font-size:13px;font-weight:600">${esc(a.tracking || 'no tracking')}</span></div>
@@ -715,7 +716,7 @@ function updateCam() {
   const fl = [['To', f && f.person], ['Courier', f && f.courier], [f && f.trkLabel ? f.trkLabel + ' (printed)' : 'Tracking (printed)', f && f.tracking], ['Piece', f && f.piece ? f.piece + (f.of ? ' of ' + f.of : '') : '']];
   if (photo) {
     $('#camF').style.gridTemplateColumns = '1fr';
-    $('#camF').innerHTML = CAM.recent.length ? CAM.recent.map(x => `<div class="f" style="min-height:0;padding:8px 12px;display:flex;align-items:center;gap:8px"><i style="width:8px;height:8px;border-radius:50%;flex:none;background:${x.kind === 'ok' ? '#46C983' : x.kind === 'dup' ? '#F2B53A' : '#FF7A45'}"></i><b class="on" style="font-size:13.5px">${esc(x.line)}</b></div>`).join('')
+    $('#camF').innerHTML = CAM.recent.length ? CAM.recent.map(x => `<div class="f" ${x.id && DB.pieces.some(p => p.id === x.id) ? `data-lpids="${x.id}"` : ''} style="min-height:0;padding:8px 12px;display:flex;align-items:center;gap:8px;${x.id && !DB.pieces.some(p => p.id === x.id) ? 'opacity:.45;text-decoration:line-through' : ''}"><i style="width:8px;height:8px;border-radius:50%;flex:none;background:${x.kind === 'ok' ? '#46C983' : x.kind === 'dup' ? '#F2B53A' : '#FF7A45'}"></i><b class="on" style="font-size:13.5px">${esc(x.line)}</b></div>`).join('')
       : `<div class="f" style="min-height:0;padding:10px 12px"><b class="on" style="font-size:13.5px;white-space:normal;line-height:1.4">Each photo is read in the background and beeps when logged. Photos stay inside the app and are deleted after 24 hours.</b></div>`;
     $('#camMs').textContent = '';
   } else {
@@ -906,29 +907,34 @@ function endSet(status) { const s = curSet(); if (!s) return; s.status = status;
 document.addEventListener('click', e => { if (CAM.open && CAM.started && N && N.focus && e.target.closest('#cam .view') && !e.target.closest('button')) { N.focus(e.clientX / window.innerWidth, e.clientY / window.innerHeight); CAM.status = 'Focusing…'; updateCam(); } }, true);
 /* long-press a logged box (log, people, delivery lists) → delete it */
 let LP = null, lpFired = 0;
-function boxMenu(id) {
-  const p = DB.pieces.find(x => x.id === id); if (!p) return;
+function boxMenu(ids) {
+  ids = (Array.isArray(ids) ? ids : [ids]).filter(id => DB.pieces.some(x => x.id === id)); if (!ids.length) return;
   N && N.haptic && N.haptic();
+  const old = document.getElementById('lpMenu'); if (old) old.remove();
   const o = document.createElement('div'); o.id = 'lpMenu';
   o.style.cssText = 'position:fixed;inset:0;z-index:90;background:rgba(15,15,16,.45);display:flex;align-items:flex-end';
-  o.innerHTML = `<div style="width:100%;background:#fff;border-radius:24px 24px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px">
-    <b style="font-size:17px">${esc(who(p))}</b><span class="sub">${esc([p.courier, pieceTxt(p), fmtTime(p.receivedAt)].filter(Boolean).join(' · '))}</span>
-    <button class="btn danger" style="height:56px;font-size:16px" data-lp="del">${ic('trash', 20, '#9F1F4D')}Delete this box</button>
-    <button class="btn" style="height:52px" data-lp="open">Open details</button>
+  const ps = ids.map(id => DB.pieces.find(x => x.id === id)).sort((a, b) => (a.piece || 0) - (b.piece || 0) || a.receivedAt - b.receivedAt);
+  const one = ps.length === 1, p0 = ps[0];
+  o.innerHTML = `<div style="width:100%;max-height:80vh;overflow:auto;background:#fff;border-radius:24px 24px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px">
+    <b style="font-size:17px">${esc(who(p0))}</b><span class="sub">${one ? esc([p0.courier, pieceTxt(p0), fmtTime(p0.receivedAt)].filter(Boolean).join(' · ')) : plural(ps.length, 'box', 'boxes') + ' — delete the wrong one'}</span>
+    ${one ? `<button class="btn danger" style="height:56px;font-size:16px" data-lp="del" data-id="${p0.id}">${ic('trash', 20, '#9F1F4D')}Delete this box</button><button class="btn" style="height:52px" data-lp="open" data-id="${p0.id}">Open details</button>`
+      : ps.map(p => `<div class="row" style="gap:8px;padding:8px 10px;border:1px solid #E6E4DE;border-radius:14px"><span class="grow"><b style="display:block;font-size:14.5px">${esc([p.courier, pieceTxt(p)].filter(Boolean).join(' · '))}</b><span class="sub" style="display:block">${esc(fmtTime(p.receivedAt) + (p.tracking ? ' · ' + p.tracking : ''))}</span></span><button class="btn sm danger" style="height:44px" data-lp="del" data-id="${p.id}">${ic('trash', 17, '#9F1F4D')}Delete</button></div>`).join('')}
     <button class="btn" style="height:52px;border:0;background:transparent" data-lp="x">Cancel</button></div>`;
   o.addEventListener('click', e => { const b = e.target.closest('[data-lp]'); if (!b && e.target !== o) return; o.remove();
     if (!b) return;
+    const id = b.dataset.id;
     if (b.dataset.lp === 'open') A.box(id);
-    if (b.dataset.lp === 'del') { const i = DB.pieces.findIndex(x => x.id === id); if (i < 0) return; const [q] = DB.pieces.splice(i, 1); save(); render();
-      toast('Deleted ' + who(q) + ' · ' + pieceTxt(q), 'bad', { label: 'Undo', fn: () => { DB.pieces.splice(Math.min(i, DB.pieces.length), 0, q); save(); render(); toast('Restored', 'ok'); } }); } });
+    if (b.dataset.lp === 'del') { const i = DB.pieces.findIndex(x => x.id === id); if (i < 0) return; const [q] = DB.pieces.splice(i, 1); save(); render(); if (CAM.open) updateCam();
+      toast('Deleted ' + who(q) + ' · ' + pieceTxt(q), 'bad', { label: 'Undo', fn: () => { DB.pieces.splice(Math.min(i, DB.pieces.length), 0, q); save(); render(); if (CAM.open) updateCam(); toast('Restored', 'ok'); } }); } });
   document.body.appendChild(o);
 }
-document.addEventListener('pointerdown', e => { const el = e.target.closest('[data-a="box"]'); if (!el) return; const x0 = e.clientX, y0 = e.clientY;
-  clearTimeout(LP && LP.t); LP = { x0, y0, t: setTimeout(() => { lpFired = Date.now(); LP = null; boxMenu(el.dataset.x); }, 550) }; });
+const LP_SEL = '[data-a="box"],[data-lpids]';
+document.addEventListener('pointerdown', e => { const el = e.target.closest(LP_SEL); if (!el || e.target.closest('[data-a]:not([data-a="box"])')) return; const x0 = e.clientX, y0 = e.clientY;
+  clearTimeout(LP && LP.t); LP = { x0, y0, t: setTimeout(() => { lpFired = Date.now(); LP = null; boxMenu(el.dataset.lpids ? el.dataset.lpids.split(',') : el.dataset.x); }, 550) }; });
 document.addEventListener('pointermove', e => { if (LP && Math.hypot(e.clientX - LP.x0, e.clientY - LP.y0) > 12) { clearTimeout(LP.t); LP = null; } });
 ['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => { if (LP) { clearTimeout(LP.t); LP = null; } }));
-document.addEventListener('contextmenu', e => { if (e.target.closest('[data-a="box"]')) e.preventDefault(); });
-document.addEventListener('click', e => { if (Date.now() - lpFired < 700 && e.target.closest('[data-a="box"]')) { e.stopPropagation(); e.preventDefault(); } }, true);
+document.addEventListener('contextmenu', e => { if (e.target.closest(LP_SEL)) e.preventDefault(); });
+document.addEventListener('click', e => { if (Date.now() - lpFired < 700 && e.target.closest(LP_SEL)) { e.stopPropagation(); e.preventDefault(); } }, true);
 document.addEventListener('click', e => { const el = e.target.closest('[data-a]'); if (!el || el.disabled) return; const f = A[el.dataset.a]; if (f) { e.preventDefault(); f(el.dataset.x, el); } });
 document.addEventListener('input', e => { const k = e.target.dataset && e.target.dataset.in; if (!k) return;
   if (k === 'logQ') { UI.q = e.target.value; const b = $('#logBody'); if (b) b.innerHTML = logBody(); }
