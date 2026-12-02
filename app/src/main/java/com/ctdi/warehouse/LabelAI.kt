@@ -113,7 +113,8 @@ Answer with ONLY this JSON and nothing else:
             val j = JSONObject(out.substring(a, b + 1))
             val r = JSONObject()
             for (k in listOf("to_name", "to_company", "to_address", "from_name", "from_company", "from_address", "courier", "tracking", "piece", "of", "weight")) {
-                r.put(k, j.optString(k, "").trim().take(160))
+                val v = j.optString(k, "").trim().take(160)
+                r.put(k, if (v.lowercase() in setOf("null", "none", "n/a", "na", "unknown", "-", "not printed", "not visible")) "" else v)
             }
             r.toString()
         } catch (e: Exception) {

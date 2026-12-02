@@ -14,6 +14,8 @@
             <data android:scheme="mailto" />
         </intent>
         <package android:name="com.microsoft.office.outlook" />
+        <package android:name="com.google.android.gm" />
+        <package android:name="com.microsoft.office.excel" />
     </queries>
 
     <application

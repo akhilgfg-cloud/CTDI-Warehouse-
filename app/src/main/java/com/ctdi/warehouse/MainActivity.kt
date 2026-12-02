@@ -392,10 +392,27 @@ class MainActivity : AppCompatActivity() {
                 val ocr = reads.maxByOrNull { it.score }?.text?.text ?: ""
                 ai.read(aiImg, ocr) ?: "null"
             } else "null"
-            js("RXN.onPhotoText(${q(id)},$arr,${SystemClock.elapsedRealtime() - t0},$aiJson)")
+            // picture fingerprint of the label, so the app can tell when the same box is photographed again
+            val fp = aiImg?.let { q(dHash(it)) } ?: "''"
+            js("RXN.onPhotoText(${q(id)},$arr,${SystemClock.elapsedRealtime() - t0},$aiJson,$fp)")
         } catch (e: Exception) {
             js("RXN.onPhotoError(${q(id)},${q(e.message ?: "read failed")})")
         }
+    }
+
+    /** 256-bit difference hash of a grey 17x16 thumbnail: near-identical photos give near-identical hashes. */
+    private fun dHash(b: Bitmap): String {
+        val t = Bitmap.createScaledBitmap(b, 17, 16, true)
+        val px = IntArray(17 * 16)
+        t.getPixels(px, 0, 17, 0, 0, 17, 16)
+        fun g(c: Int) = ((c shr 16 and 255) * 299 + (c shr 8 and 255) * 587 + (c and 255) * 114)
+        val sb = StringBuilder()
+        var nib = 0; var n = 0
+        for (y in 0 until 16) for (x in 0 until 16) {
+            nib = (nib shl 1) or (if (g(px[y * 17 + x]) > g(px[y * 17 + x + 1])) 1 else 0)
+            if (++n % 4 == 0) { sb.append("0123456789abcdef"[nib]); nib = 0 }
+        }
+        return sb.toString()
     }
 
     private fun fitLong(b: Bitmap, maxSide: Int): Bitmap {
@@ -729,6 +746,21 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- files + mail
 
+    private var lastSaved: Uri? = null
+
+    /** Save to Downloads, then open it in Excel (or another app) with permission to edit and save it. */
+    private fun openForEditing(name: String, mime: String, bytes: ByteArray) {
+        val where = saveToDownloads(name, mime, bytes)
+        val uri = lastSaved ?: FileProvider.getUriForFile(this, "$packageName.files", File(where))
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        try {
+            startActivity(Intent(view).setPackage("com.microsoft.office.excel"))
+        } catch (_: ActivityNotFoundException) {
+            try { startActivity(Intent.createChooser(view, name)) } catch (_: Exception) { js("RXN.toast(${q("Saved to $where — no app found to open it")})") }
+        }
+    }
+
     private fun saveToDownloads(name: String, mime: String, bytes: ByteArray): String {
         return if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
@@ -742,6 +774,7 @@ class MainActivity : AppCompatActivity() {
                 if (out == null) throw IllegalStateException("Could not write the file")
                 out.write(bytes)
             }
+            lastSaved = uri
             "Downloads/CTDI Warehouse/$name"
         } else {
             val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
@@ -760,19 +793,21 @@ class MainActivity : AppCompatActivity() {
         val send = Intent(Intent.ACTION_SEND)
             .setType(mime)
             .putExtra(Intent.EXTRA_STREAM, uri)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         startActivity(Intent.createChooser(send, name))
     }
 
-    private fun openMailNow(to: String, subject: String, body: String) {
+    private fun openMailNow(to: String, subject: String, body: String, app: String = "outlook") {
         val uri = Uri.parse("mailto:" + Uri.encode(to, "@.+-_") + "?subject=" + Uri.encode(subject) + "&body=" + Uri.encode(body))
         val base = Intent(Intent.ACTION_SENDTO, uri).apply {
             if (to.isNotBlank()) putExtra(Intent.EXTRA_EMAIL, arrayOf(to))
             putExtra(Intent.EXTRA_SUBJECT, subject)
             putExtra(Intent.EXTRA_TEXT, body)
         }
+        val pkg = when (app) { "gmail" -> "com.google.android.gm"; "ask" -> null; else -> "com.microsoft.office.outlook" }
         try {
-            startActivity(Intent(base).setPackage("com.microsoft.office.outlook"))
+            if (pkg == null) throw ActivityNotFoundException()
+            startActivity(Intent(base).setPackage(pkg))
         } catch (_: ActivityNotFoundException) {
             try {
                 startActivity(Intent.createChooser(base, "Send pickup notice"))
@@ -886,6 +921,13 @@ class MainActivity : AppCompatActivity() {
         fun pickImage() = runOnUiThread { pickImage.launch("image/*") }
 
         @JavascriptInterface
+        fun openFile(name: String, mime: String, base64: String): String = try {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            runOnUiThread { try { openForEditing(name, mime, bytes) } catch (e: Exception) { js("RXN.toast(${q(e.message ?: "could not open")})") } }
+            "ok"
+        } catch (e: Exception) { "err:" + (e.message ?: "could not open") }
+
+        @JavascriptInterface
         fun saveFile(name: String, mime: String, base64: String): String = try {
             "ok:" + saveToDownloads(name, mime, Base64.decode(base64, Base64.DEFAULT))
         } catch (e: Exception) {
@@ -903,6 +945,9 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openMail(to: String, subject: String, body: String) = runOnUiThread { openMailNow(to, subject, body) }
+
+        @JavascriptInterface
+        fun openMailWith(to: String, subject: String, body: String, app: String) = runOnUiThread { openMailNow(to, subject, body, app) }
 
         @JavascriptInterface
         fun openAppSettings() = runOnUiThread {
