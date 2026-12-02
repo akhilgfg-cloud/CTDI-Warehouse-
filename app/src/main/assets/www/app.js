@@ -137,7 +137,7 @@ function findDup(f, setId, exceptId) {
 function trkLabel(raw, trk) { const u = String(raw || '').toUpperCase(); if (/WAY ?BILL/.test(u)) return 'Way Bill'; if (/\bPIN\b/.test(u)) return 'PIN'; if (/SHIPMENT/.test(u)) return 'Shipment'; if (/^1Z/.test(trk || '')) return 'Tracking'; return 'Tracking'; }
 /* a lone sender line is treated as the sender company */
 const JUNK_NAME = /\b(PAS|COUVRIR|COUVR|COVER|FRAGILE|HANDLE|CARE|SIDE|URGENT|PRIORITY|PRIORITAIRE|ENVELOPE|ENVELOPPE|PAK|EXPRESS|EXPEDITED|NOTE|REF|DATE|PIECES?|WEIGHT|POIDS|SIGNATURE|DELIVERY|LIVRAISON|PACKING|SLIP|INSIDE|KEEP|DRY|THIS|DO|NOT|NE|LE|LA|DE|DES|POUR|AVEC)\b/i;
-const HEAD_RE = /^\s*(?:T[O0]\s*[\/|I1l]?\s*[AÀ]|T[O0]IA|SHIP\s*T[O0]|FR[O0]M\s*[\/|I1l]?\s*DE|FR[O0]MIDE|SHIP\s*FR[O0]M|T[O0]|FR[O0]M)\b[\s:.\-]*/i;
+const HEAD_RE = /^\s*(?:T[O0]\s*[\/|I1lJ]?\s*[AÀ]\b|T[O0]IA|SHIP\s*T[O0]|FR[O0]M\s*[\/|I1l]?\s*DE|FR[O0]MIDE|SHIP\s*FR[O0]M|T[O0]|FR[O0]M)\b[\s:.\-]*/i;
 const unhead = v => String(v || '').replace(HEAD_RE, '').trim();
 /* the sender can never be the receiver: drop sender details that repeat the receiver's name or street */
 function cleanSender(o) {
@@ -151,7 +151,7 @@ function cleanSender(o) {
 function fromParse(f) {
   const o = fromParse0(f);
   Object.keys(o).forEach(k => { if (typeof o[k] === 'string' && NOTHING.test(o[k].trim())) o[k] = ''; });
-  ['person', 'company', 'fromName', 'fromCompany'].forEach(k => { if (o[k]) o[k] = unhead(o[k]); });
+  ['person', 'company', 'fromName', 'fromCompany'].forEach(k => { if (o[k]) o[k] = unhead(o[k]).replace(/^[JI\/|]A\s+(?=\S)/i, ''); });
   if (o.person && JUNK_NAME.test(o.person)) o.person = '';
   const fromTxt = (o.fromName + ' ' + o.fromCompany + ' ' + o.fromAddress).toUpperCase(), street = (o.toAddress.split(',')[0] || '').toUpperCase();
   if ((o.person && fromTxt.includes(o.person.toUpperCase())) || (street.length > 6 && fromTxt.includes(street))) { o.fromName = ''; o.fromCompany = ''; o.fromAddress = ''; o.fromPhone = ''; }
@@ -340,7 +340,15 @@ function onPhotoText(id, frame, ms, ai, hash) {
     photoDone((f.person || 'Photo') + ' — needs review: ' + reason.charAt(0).toLowerCase() + reason.slice(1), 'warn');
     if (!CAM.open) toast('A photo needs review: ' + reason, 'warn', { label: 'Review', fn: () => push('review') }); render(); };
   if (!f.person && !f.tracking && !f.toAddress) return toReview('Couldn’t read the label');
-  if (f.person && f.person.trim().split(/\s+/).length < 2) {
+  if (!f.person && f.company && (f.toAddress || f.tracking)) {
+    const comp = unhead(f.company); if (comp && !JUNK_NAME.test(comp)) { f.person = tc(comp); f.companyOnly = true; f.flags = (f.flags || []).concat(['Addressed to a company — no person named on the label']); }
+  }
+  if (!f.companyOnly && f.person && f.person.trim().split(/\s+/).length < 2) {
+    const w = pkey(f.person), comp = unhead(f.company || '');
+    const isCompany = (comp && pkey(comp).split(' ').includes(w)) || /^(ROGERS|CTDI|BELL|TELUS|SHAW|FIDO|VIDEOTRON|PCA|RECEIVING|WAREHOUSE|SHIPPING)$/.test(w);
+    if (isCompany) { f.person = tc(comp && pkey(comp).split(' ').length <= 3 ? comp : f.person); f.company = f.company ? unhead(f.company) : ''; f.companyOnly = true; f.flags = (f.flags || []).concat(['Addressed to a company — no person named on the label']); }
+  }
+  if (!f.companyOnly && f.person && f.person.trim().split(/\s+/).length < 2) {
     const w = pkey(f.person), m = Object.values(DB.people).filter(p => pkey(p.name).split(' ').includes(w));
     if (m.length === 1) f.person = m[0].name; else return toReview('Only one name read — add the first and last name');
   }
