@@ -358,7 +358,8 @@ function onPhotoText(id, frame, ms, ai, hash) {
   if (!f.piece && !f.of && multiKnown) return toReview('Piece number not clear');
   let logged = null;
   commit(f, 'photo', { receivedAt: meta.takenAt, setId: meta.setId, photoId: id, onLogged: p => { logged = p; } });
-  if (logged) photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged) + ((logged.fromCompany || logged.fromName) ? ' · from ' + (logged.fromCompany || logged.fromName) : ''), 'ok', logged.id);
+  if (logged) { const mo = missingOf(sk(logged));
+    photoDone('Logged ' + who(logged) + ' · ' + pieceTxt(logged) + (mo.miss.length ? ' · ' + mo.miss.length + ' more to scan (box ' + rangeTxt(mo.miss) + ' of ' + mo.of + ')' : (mo.of > 1 ? ' · all ' + mo.of + ' scanned' : '')) + ((logged.fromCompany || logged.fromName) ? ' · from ' + (logged.fromCompany || logged.fromName) : ''), mo.miss.length ? 'warn' : 'ok', logged.id); }
   else { const ex = findDup(f, meta.setId || '-'); photoDone('Already logged: ' + who(f) + (ex ? ' · ' + pieceTxt(ex) : ''), 'dup'); }
 }
 function camResult(kind, p) { CAM.result = { kind, name: who(p), sub: kind === 'ok' ? pieceTxt(p) + (p.courier ? ' · ' + p.courier : '') : pieceTxt(p) + ' · logged at ' + fmtTime(p.receivedAt) }; clearTimeout(CAM.resT); CAM.resT = setTimeout(() => { CAM.result = null; updateCam(); }, 1800); updateCam(); }
@@ -367,6 +368,22 @@ function openCamera() {
   UI.drawer = false; UI.sheet = null; document.documentElement.classList.add('cam'); N && N.setChrome && N.setChrome('#111214', false); renderCam();
   CAM.mode = DB.camMode || 'photo';
   if (N) N.startCamera(CAM.mode); else { CAM.error = 'nocam'; renderCam(); }
+}
+/* boxes still missing in the open delivery (e.g. 3 of 5 scanned for one person) */
+function openMissing() { const s = curSet(); if (!s) return []; const ps = setPieces(s.id);
+  return Array.from(new Set(ps.map(sk).filter(Boolean))).map(t => ({ m: missingOf(t), p: ps.find(x => sk(x) === t) })).filter(x => x.m.miss.length); }
+function missingWarn() {
+  const miss = openMissing(); if (!miss.length) return false;
+  N && N.buzz && DB.sound && N.buzz();
+  const o = document.createElement('div'); o.id = 'lpMenu';
+  o.style.cssText = 'position:fixed;inset:0;z-index:95;background:rgba(15,15,16,.55);display:flex;align-items:flex-end';
+  o.innerHTML = `<div style="width:100%;background:#fff;border-radius:24px 24px 0 0;padding:20px 16px calc(18px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px">
+    <div class="row" style="gap:10px">${ic('alert', 26, '#B42318', 2.2)}<b style="font-size:18px">Boxes still missing</b></div>
+    ${miss.map(x => `<div style="padding:10px 12px;border-radius:14px;background:#FEE4E2;color:#7A1A12;font-size:15px;font-weight:700">${esc(who(x.p))}: box ${rangeTxt(x.m.miss)} of ${x.m.of} not scanned <span style="font-weight:600;opacity:.8">· ${esc(x.p.courier || '')}</span></div>`).join('')}
+    <button class="btn pri" style="height:56px;font-size:16px" data-mw="scan">Keep scanning</button>
+    <button class="btn" style="height:52px" data-mw="close">Close camera anyway</button></div>`;
+  o.addEventListener('click', e => { const b = e.target.closest('[data-mw]'); if (!b) return; o.remove(); if (b.dataset.mw === 'close') closeCamera(); });
+  document.body.appendChild(o); return true;
 }
 function closeCamera() { CAM.open = false; CAM.started = false; CAM.pausedBySystem = false; if (N) { N.stopCamera(); N.setChrome && N.setChrome('#F5F4F0', true); } document.documentElement.classList.remove('cam'); $('#cam').hidden = true; render(); }
 
@@ -393,7 +410,8 @@ window.RXN = {
   onBack: () => {
     if (UI.sheet) { closeSheet(); return true; }
     if (UI.drawer) { UI.drawer = false; render(); return true; }
-    if (CAM.open) { closeCamera(); return true; }
+    { const m = document.getElementById('lpMenu'); if (m) { m.remove(); return true; } }
+    if (CAM.open) { if (!missingWarn()) closeCamera(); return true; }
     if (top() && top().name === 'signoff') { UI.pages = []; UI.tab = 'home'; render(); return true; }
     if (UI.pages.length) { pop(); return true; }
     if (UI.tab !== 'home') { UI.tab = 'home'; render(); return true; }
@@ -490,10 +508,20 @@ function groupsHtml(list, mailDayK) {
     const lastK = dk(Math.max(...ps.map(p => p.receivedAt)));
     return `<div class="card" style="overflow:hidden" data-lpids="${ps.map(p => p.id).join(',')}"><div class="row" style="padding:14px">${avatar(pname(k), 46)}<span class="grow"><span class="row" style="gap:8px"><span class="h3 ell">${esc(pname(k))}</span><span class="badge">${ps.length}</span></span><span class="sub ell" style="display:block">${esc(comp ? comp.company : 'No company on label')}</span></span>
       <button class="btn sm" style="border:0;background:#DDF4F2;color:#0B6B66" data-a="mail" data-x="${esc(k)}" data-y="${mailDayK || lastK}">${ic('mail', 18)}Email</button></div>
-      ${Object.keys(sh).map(s => { const l = sh[s].sort((a, b) => (a.piece || 0) - (b.piece || 0)), a = l[0], mo = missingOf(a.tracking);
-        return `<div class="ship"><div class="row" style="gap:8px">${cchip(a.courier)}<span class="m ell" style="font-size:13px;font-weight:600">${esc(a.tracking || 'no tracking')}</span></div>
-        <div class="sub" style="margin-top:5px">${mo.of > 1 ? l.length + ' of ' + mo.of + ' here' + (mo.miss.length ? ' · <span style="color:#B42318">missing ' + rangeTxt(mo.miss) + '</span>' : ' · complete') : plural(l.length, 'box', 'boxes')}${a.fromCompany || a.fromName ? ' · from ' + esc(a.fromCompany || a.fromName) : ''}</div>
-        <div class="pcs">${l.map(p => `<button class="pc" data-a="box" data-x="${p.id}">${p.flags && p.flags.length ? '<i></i>' : ''}${p.piece ? p.piece + (p.of ? '/' + p.of : '') : 'Box'} · ${fmtTime(p.receivedAt)}</button>`).join('')}</div></div>`; }).join('')}</div>`;
+      ${(ps.find(p => p.toAddress) || {}).toAddress ? `<div class="sub" style="padding:0 14px 12px;margin-top:-6px;line-height:1.4">${ic('pin', 14, '#77756E')} ${esc((ps.find(p => p.toAddress) || {}).toAddress)}</div>` : ''}
+      ${Object.keys(sh).map(s => { const l = sh[s].sort((a, b) => (a.piece || 0) - (b.piece || 0)), a = l[0], mo = missingOf(sk(a)), of = mo.of || Math.max(0, ...l.map(p => p.of || 0));
+        const sender = (l.find(p => p.fromCompany || p.fromName) || {}), fa = (l.find(p => p.fromAddress) || {}).fromAddress, w = wSum(l);
+        const cell = (k, v, extra) => `<div style="min-width:0"><div style="font-size:11px;font-weight:800;color:#8A8880;text-transform:uppercase;letter-spacing:.03em">${k}</div><div style="font-size:14.5px;font-weight:700;${extra || ''}" class="ell">${v}</div></div>`;
+        return `<div class="ship" data-a="box" data-x="${a.id}" data-lpids="${l.map(p => p.id).join(',')}" style="cursor:pointer">
+          <div style="display:grid;grid-template-columns:1.1fr .9fr .8fr;gap:10px">
+            ${cell('Carrier', esc(a.courier || '—'), 'color:' + coC(a.courier)[1])}
+            ${cell('Boxes', of > 1 ? l.length + ' of ' + of : String(l.length), mo.miss.length ? 'color:#B42318' : '')}
+            ${cell('Weight', esc(w || '—'))}</div>
+          <div style="display:grid;grid-template-columns:1.1fr 1.7fr;gap:10px;margin-top:10px">
+            ${cell('Date', esc(shortLabel(dk(a.receivedAt)) + ' · ' + fmtTime(a.receivedAt)))}
+            <div style="min-width:0"><div style="font-size:11px;font-weight:800;color:#8A8880;text-transform:uppercase;letter-spacing:.03em">Sender</div><div style="font-size:14.5px;font-weight:700" class="ell">${esc(sender.fromCompany || sender.fromName || '—')}</div>${fa ? `<div class="sub" style="line-height:1.35;white-space:normal">${esc(fa)}</div>` : ''}</div></div>
+          ${mo.miss.length ? `<div class="alert pink" style="margin-top:10px;padding:8px 11px;font-size:13.5px">${ic('alert', 16, '#9F1F4D')}<span>Missing box ${rangeTxt(mo.miss)} of ${mo.of} — not scanned yet</span></div>` : ''}
+          ${l.some(p => p.flags && p.flags.length) ? `<div style="margin-top:8px"><span class="flag">Check</span></div>` : ''}</div>`; }).join('')}</div>`;
   }).join('');
 }
 function vLog() {
@@ -685,6 +713,9 @@ function exRange() {
   const e = new Date(b); e.setDate(e.getDate() - 1);
   return { a: a.getTime(), b: b.getTime(), title, sub, fileRange: P === 'day' ? dk(a) : P === 'week' ? dk(a) + '_to_' + dk(e) : dk(a).slice(0, 7) };
 }
+/* total weight of a group of boxes, e.g. "38 lb"; a single printed weight is kept as printed */
+function wSum(l) { const v = l.map(p => { const m = String(p.weight || '').toUpperCase().match(/([\d.]+)\s*(LBS?|KGS?)?/); return m ? { n: +m[1], u: (m[2] || 'LB').startsWith('K') ? 'kg' : 'lb' } : null; }).filter(Boolean);
+  if (!v.length) return ''; const u = v[0].u; return (Math.round(v.reduce((a, x) => a + (x.u === u ? x.n : u === 'lb' ? x.n * 2.20462 : x.n / 2.20462), 0) * 10) / 10) + ' ' + u + (v.length < l.length ? ' (some not printed)' : ''); }
 function exData() {
   const R = exRange(), G = UI.ex.group;
   const inP = DB.pieces.filter(p => p.receivedAt >= R.a && p.receivedAt < R.b);
@@ -695,13 +726,16 @@ function exData() {
   const keys = Array.from(new Set(rows.map(keyOf))).sort((x, y) => G === 'date' ? y.localeCompare(x) : (counts[y] - counts[x]) || x.localeCompare(y));
   let missTotal = 0; const missShips = new Set();
   const sections = keys.map(k => {
-    const list = rows.filter(p => keyOf(p) === k).sort((a, b) => a.receivedAt - b.receivedAt), out = [], seen = {};
+    const list = rows.filter(p => keyOf(p) === k).sort((a, b) => a.receivedAt - b.receivedAt), sh = {}, out = [];
+    list.forEach(p => { (sh[shipKey(p)] = sh[shipKey(p)] || []).push(p); });
     let mc = 0;
-    list.forEach(p => { const mo = missingOf(p.tracking), s = setById(p.setId);
-      out.push({ miss: false, date: dk(p.receivedAt), time: pad(new Date(p.receivedAt).getHours()) + ':' + pad(new Date(p.receivedAt).getMinutes()), name: who(p), courier: p.courier || '', trk: p.tracking || '', piece: p.piece ? p.piece + '/' + (p.of || '?') : '1 box',
-        status: mo.miss.length ? 'Received · shipment incomplete' : 'Received', company: p.company || '', from: fromLine(p), to: p.toAddress || '', ld: p.labelDate || '', w: p.weight || '', set: s ? 'Delivery ' + s.n + (s.status === 'partial' ? ' (partial)' : '') : '' });
-      if (mo.miss.length && !seen[p.tracking]) { seen[p.tracking] = 1; missShips.add(p.tracking); missTotal += mo.miss.length; mc += mo.miss.length;
-        out.push({ miss: true, date: '', time: '', name: who(p), courier: p.courier || '', trk: p.tracking, piece: rangeTxt(mo.miss) + ' of ' + mo.of, status: 'MISSING · ' + mo.miss.length + ' not received', company: p.company || '', from: fromLine(p), to: p.toAddress || '', ld: p.labelDate || '', w: '', set: s ? 'Delivery ' + s.n : '' }); } });
+    Object.values(sh).forEach(l => { const a = l[0], mo = missingOf(sk(a)), of = mo.of || Math.max(0, ...l.map(p => p.of || 0));
+      if (mo.miss.length) { missShips.add(sk(a)); missTotal += mo.miss.length; mc += mo.miss.length; }
+      out.push({ miss: mo.miss.length > 0, date: dk(a.receivedAt), time: pad(new Date(a.receivedAt).getHours()) + ':' + pad(new Date(a.receivedAt).getMinutes()),
+        name: who(a), company: (l.find(p => p.company) || {}).company || '', to: (l.find(p => p.toAddress) || {}).toAddress || '',
+        sender: (l.find(p => p.fromCompany || p.fromName) || {}).fromCompany || (l.find(p => p.fromName) || {}).fromName || '', fromAddr: (l.find(p => p.fromAddress) || {}).fromAddress || '',
+        boxes: of > 1 ? l.length + ' of ' + of : String(l.length), boxN: l.length, w: wSum(l), courier: a.courier || '',
+        status: mo.miss.length ? 'MISSING ' + rangeTxt(mo.miss) + ' of ' + mo.of : 'Complete' }); });
     return { key: k, label: G === 'date' ? dayLabel(k) + (relLabel(k) ? ' · ' + relLabel(k) : '') : k, boxes: list.length, missing: mc, rows: out };
   });
   return { R, G, inP, counts, only, rows, sections, missTotal, missShips, people: new Set(rows.map(personKey)).size, ships: new Set(rows.map(shipKey)).size };
@@ -721,41 +755,38 @@ function pExport() {
     ${G !== 'date' && D.inP.length ? `<div class="pills"><button class="pill ${!D.only ? 'on' : ''}" data-a="exOnly" data-x="">${G === 'courier' ? 'All couriers' : 'All people'}<b>${D.inP.length}</b></button>${Object.keys(D.counts).sort((a, b) => D.counts[b] - D.counts[a]).map(k => `<button class="pill ${D.only === k ? 'on' : ''}" data-a="exOnly" data-x="${esc(k)}">${esc(k)}<b>${D.counts[k]}</b></button>`).join('')}</div>` : ''}
     <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px">${tiles.map(([n, l, cls]) => `<div class="mtile ${cls}"><b>${n}</b><span>${l}</span></div>`).join('')}</div>
     ${D.missTotal ? `<div class="alert red">${ic('alert', 20, '#B42318', 2.2)}<span>${plural(D.missShips.size, 'shipment is', 'shipments are')} incomplete — ${plural(D.missTotal, 'piece')} not received. They are the red rows below and in the Excel file.</span></div>` : ''}
-    <div class="row" style="justify-content:space-between;margin:4px 2px 0"><b>Report</b><span class="sub">${D.sections.reduce((a, s) => a + s.rows.length, 0)} rows · ${plural(D.sections.length, 'group')}</span></div>
-    ${D.rows.length ? `<div class="tbl"><div class="in2"><div class="tr th"><span>Date</span><span>Time</span><span>Recipient</span><span>Courier</span><span>Tracking</span><span>Piece</span><span>Status</span><span>Company</span><span>From</span><span>To address</span><span>Label date</span><span>Weight</span><span>Delivery</span></div>
+    <div class="row" style="justify-content:space-between;margin:4px 2px 0"><b>Report</b><span class="sub">${plural(D.sections.reduce((a, s) => a + s.rows.length, 0), 'shipment')} · ${plural(D.sections.length, 'group')}</span></div>
+    ${D.rows.length ? `<div class="tbl"><div class="in2"><div class="tr th"><span>Date</span><span>Receiver</span><span>Receiver company</span><span>Receiver address</span><span>Sender</span><span>Sender address</span><span>Boxes</span><span>Weight</span><span>Carrier</span><span>Status</span></div>
       ${D.sections.map(s => { const c = G === 'courier' ? coC(s.key) : G === 'person' ? avC(s.key) : ['#ECEDF1', '#3B3F4A'];
         return `<div class="tgrp ${s.missing ? 'bad' : ''}"><span class="chip" style="background:${c[0]};color:${c[1]}">${esc(s.label)}</span><span>${plural(s.boxes, 'box', 'boxes')}</span>${s.missing ? `<span style="color:#B42318">· ${s.missing} missing</span>` : ''}</div>` +
-          s.rows.map(r => `<div class="tr ${r.miss ? 'missing' : ''}"><span class="mono">${esc(r.date ? shortLabel(r.date) : '—')}</span><span class="mono">${esc(r.time || '—')}</span><span style="font-weight:800">${esc(r.name)}</span><span>${esc(r.courier)}</span><span class="mono">${esc(r.trk)}</span><span class="mono">${esc(r.piece)}</span><span style="font-weight:800;color:${r.miss || /incomplete/.test(r.status) ? '#B42318' : '#146E3F'}">${esc(r.status)}</span><span>${esc(r.company || '—')}</span><span>${esc(r.from)}</span><span>${esc(r.to)}</span><span>${esc(r.ld ? isoLabel(r.ld) : '')}</span><span>${esc(r.w || '—')}</span><span>${esc(r.set)}</span></div>`).join(''); }).join('')}
-      <div class="ttot"><span>Total</span><span>${plural(D.rows.length, 'box', 'boxes')} received · ${plural(D.ships, 'shipment')} · ${plural(D.people, 'person', 'people')}</span>${D.missTotal ? `<span style="color:#B42318">${D.missTotal} missing</span>` : ''}</div></div></div>
-      <div class="sub" style="margin-top:-4px">Swipe sideways for every column. Red rows are pieces that have not been received.</div>`
+          s.rows.map(r => `<div class="tr ${r.miss ? 'missing' : ''}"><span class="mono">${esc(shortLabel(r.date))}</span><span style="font-weight:800">${esc(r.name)}</span><span>${esc(r.company || '—')}</span><span>${esc(r.to || '—')}</span><span>${esc(r.sender || '—')}</span><span>${esc(r.fromAddr || '—')}</span><span class="mono">${esc(r.boxes)}</span><span>${esc(r.w || '—')}</span><span>${esc(r.courier || '—')}</span><span style="font-weight:800${r.miss ? ';color:#B42318' : ''}">${esc(r.status)}</span></div>`).join(''); }).join('')}</div></div>
+      <div class="ttot"><span>Total</span><span>${plural(D.rows.length, 'box', 'boxes')} received · ${plural(D.ships, 'shipment')} · ${plural(D.people, 'person', 'people')}</span>${D.missTotal ? `<span style="color:#B42318">${D.missTotal} missing</span>` : ''}</div>
+      <div class="sub" style="margin-top:-4px">One row per shipment. Swipe sideways for every column. Red rows are shipments with boxes still missing.</div>`
       : `<div class="empty"><b>Nothing received in this period</b><span>Step back with the arrow, or pick Weekly or Monthly.</span></div>`}
     <button class="btn pri" data-a="exOpen" ${D.rows.length ? '' : 'disabled'}>${ic('edit', 22, '#fff')}Open in Excel to edit</button>
     <div class="sub" style="margin-top:-6px;text-align:center">Saved to Downloads/CTDI Warehouse and opened in Excel, ready to edit and save.</div>
     <button class="btn" data-a="exXlsx" ${D.rows.length ? '' : 'disabled'}>${ic('exp', 20)}Download Excel only</button>
     <div class="grid2"><button class="btn" data-a="exCsv" ${D.rows.length ? '' : 'disabled'}>Download CSV</button><button class="btn" data-a="exShare" ${D.rows.length ? '' : 'disabled'}>${ic('share', 19)}Share Excel</button></div>
     <div class="m" style="text-align:center;font-size:12px;color:#55544F;overflow-wrap:anywhere">${esc(D.file)}.xlsx</div>
-    <div class="alert grey">${ic('phone', 18, '#45443F')}<span>Saved to Downloads › CTDI Warehouse. Excel keeps the red rows, group headings and subtotals; CSV can't hold colour, so missing pieces have Status = MISSING. Everything stays on this phone.</span></div></div>`;
+    <div class="alert grey">${ic('phone', 18, '#45443F')}<span>Saved to Downloads › CTDI Warehouse. Excel keeps the red rows and group headings; in CSV, incomplete shipments have Status = MISSING. Everything stays on this phone.</span></div></div>`;
 }
 function buildXlsx(D) {
-  const head = ['Date', 'Time', 'Recipient', 'Courier', 'Tracking', 'Piece', 'Status', 'Company', 'From', 'To address', 'Label date', 'Weight', 'Delivery'];
+  const head = ['Date', 'Time', 'Receiver', 'Receiver company', 'Receiver address', 'Sender', 'Sender address', 'Boxes', 'Weight', 'Carrier', 'Status'];
   const rows = [{ s: 5, c: ['CTDI Warehouse — receiving report'] }, { c: [D.R.title + (D.R.sub ? ' (' + D.R.sub + ')' : '') + ' · grouped by ' + D.G + (D.only ? ' · only ' + D.only : '')] },
     { c: [plural(D.rows.length, 'box', 'boxes') + ' · ' + plural(D.ships, 'shipment') + ' · ' + plural(D.people, 'person', 'people') + ' · ' + D.missTotal + ' missing'], s: D.missTotal ? 6 : 0 }, { c: [] }, { s: 1, c: head }];
   D.sections.forEach(s => {
     rows.push({ s: 3, c: [s.label + ' — ' + plural(s.boxes, 'box', 'boxes') + (s.missing ? ' · ' + s.missing + ' missing' : '')] });
-    s.rows.forEach(r => { const vals = [r.date, r.time, r.name, r.courier, r.trk, r.piece, r.status, r.company, r.from, r.to, r.ld, r.w, r.set];
-      rows.push(r.miss ? { s: 2, c: vals } : { s: 0, c: vals, cs: /incomplete/.test(r.status) ? { 6: 6 } : null }); });
+    s.rows.forEach(r => { const vals = [r.date, r.time, r.name, r.company, r.to, r.sender, r.fromAddr, r.boxes, r.w, r.courier, r.status];
+      rows.push(r.miss ? { s: 2, c: vals } : { s: 0, c: vals }); });
   });
-  rows.push({ s: 4, c: ['Total', '', plural(D.rows.length, 'box', 'boxes'), '', '', '', D.missTotal ? D.missTotal + ' missing' : 'Nothing missing'] });
-  const byC = splitOf(D.rows), byP = {}; D.rows.forEach(p => { const k = pname(personKey(p)); byP[k] = (byP[k] || 0) + 1; });
-  const sum = [{ s: 5, c: ['Summary'] }, { c: [] }, { s: 1, c: ['By courier', 'Boxes'] }].concat(byC.map(c => ({ c: [c.name, c.n] }))).concat([{ c: [] }, { s: 1, c: ['By person', 'Boxes'] }]).concat(Object.keys(byP).sort((a, b) => byP[b] - byP[a]).map(k => ({ c: [k, byP[k]] })));
-  if (D.missTotal) { sum.push({ c: [] }, { s: 1, c: ['Missing pieces', 'Count'] }); D.sections.forEach(s => s.rows.filter(r => r.miss).forEach(r => sum.push({ s: 2, c: [r.name + ' · ' + r.courier + ' ' + r.trk + ' · pieces ' + r.piece, +r.status.split('· ')[1].split(' ')[0]] }))); }
-  return XLSXW.build([{ name: 'Report', cols: [12, 8, 22, 14, 24, 10, 28, 24, 44, 40, 12, 10, 16], freeze: 5, rows }, { name: 'Summary', cols: [56, 10], rows: sum }]);
+  rows.push({ s: 4, c: ['Total', '', plural(D.rows.length, 'box', 'boxes'), '', '', '', '', String(D.rows.length), '', '', D.missTotal ? D.missTotal + ' missing' : 'Nothing missing'] });
+  return XLSXW.build([{ name: 'Report', cols: [12, 7, 22, 20, 36, 26, 36, 9, 12, 13, 22], freeze: 5, rows }]);
 }
 function buildCsv(D) {
   const q = v => { v = String(v == null ? '' : v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
-  const head = ['Group', 'Date', 'Time', 'Recipient', 'Courier', 'Tracking', 'Piece', 'Status', 'Company', 'From', 'To address', 'Label date', 'Weight', 'Delivery'];
-  const lines = [head.join(',')]; D.sections.forEach(s => s.rows.forEach(r => lines.push([s.label, r.date, r.time, r.name, r.courier, r.trk, r.piece, r.miss ? 'MISSING' : r.status, r.company, r.from, r.to, r.ld, r.w, r.set].map(q).join(','))));
-  return '﻿' + lines.join('\r\n');
+  const head = ['Date', 'Time', 'Receiver', 'Receiver company', 'Receiver address', 'Sender', 'Sender address', 'Boxes', 'Weight', 'Carrier', 'Status'];
+  const lines = [head.join(',')]; D.sections.forEach(s => s.rows.forEach(r => lines.push([r.date, r.time, r.name, r.company, r.to, r.sender, r.fromAddr, r.boxes, r.w, r.courier, r.status].map(q).join(','))));
+  return '\ufeff' + lines.join('\r\n');
 }
 function saveBytes(name, mime, b64, share) {
   if (N) { if (share) { N.shareFile(name, mime, b64); return; } const r = N.saveFile(name, mime, b64); if (String(r).startsWith('ok:')) toast('Saved to ' + String(r).slice(3), 'ok', { label: 'Share', fn: () => N.shareFile(name, mime, b64) }); else toast('Could not save: ' + String(r).slice(4), 'bad'); return; }
@@ -912,7 +943,7 @@ const A = {
   drawer: () => { UI.drawer = true; render(); }, drawerClose: () => { UI.drawer = false; render(); },
   menu: x => { UI.drawer = false; if (x === 'scan') return openCamera(); if (x.startsWith('tab:')) return A.tab(x.slice(4)); UI.pages = []; push(x); },
   sound: () => { DB.sound = !DB.sound; save(); if (DB.sound) beep(); render(); },
-  scan: () => openCamera(), camClose: () => closeCamera(), camRetry: () => { CAM.error = null; CAM.status = 'Starting camera…'; renderCam(); N && N.startCamera(CAM.mode); },
+  scan: () => openCamera(), camClose: () => { if (!missingWarn()) closeCamera(); }, camRetry: () => { CAM.error = null; CAM.status = 'Starting camera…'; renderCam(); N && N.startCamera(CAM.mode); },
   camMode: x => { if (x === CAM.mode) return; DB.camMode = x; save(); CAM.mode = x; CAM.started = false; CAM.status = 'Starting camera…'; pend.clear(); lastCand = null; renderCam(); N && N.startCamera(x); },
   appSettings: () => N && N.openAppSettings(), torch: () => { CAM.torch = !CAM.torch; N && N.torch(CAM.torch); renderCam(); },
   shutter: () => takePhoto(),

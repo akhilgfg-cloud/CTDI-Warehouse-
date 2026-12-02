@@ -132,9 +132,10 @@ class MainActivity : AppCompatActivity() {
         // label photos: deleted after 24 h, now and every 6 h in the background
         ocrExecutor.execute { Photos.cleanup(this) }
         ocrExecutor.execute { ai.prepare() }
+        WorkManager.getInstance(this).cancelUniqueWork("photo-cleanup")
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "photo-cleanup", ExistingPeriodicWorkPolicy.KEEP,
-            PeriodicWorkRequestBuilder<PhotoCleanup>(6, TimeUnit.HOURS).build()
+            "photo-cleanup-hourly", ExistingPeriodicWorkPolicy.KEEP,
+            PeriodicWorkRequestBuilder<PhotoCleanup>(1, TimeUnit.HOURS).build()
         )
 
         WindowCompat.setDecorFitsSystemWindows(window, false)

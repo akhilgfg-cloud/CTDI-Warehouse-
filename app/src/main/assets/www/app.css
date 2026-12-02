@@ -110,8 +110,8 @@ textarea.in{height:auto;padding:12px 14px;line-height:1.5;resize:vertical}
 .sw.on{background:#1E9E5A}.sw.on i{left:23px}
 /* table */
 .tbl{overflow-x:auto;background:#fff;border:1px solid var(--line);border-radius:18px}
-.tbl .in2{min-width:1800px;font-size:12.5px}
-.tr{display:grid;grid-template-columns:76px 66px 132px 104px 196px 70px 190px 160px 240px 270px 104px 74px 140px;padding:9px 14px;font-weight:600;border-top:1px solid var(--line2)}
+.tbl .in2{min-width:1400px;font-size:12.5px}
+.tr{display:grid;grid-template-columns:76px 140px 130px 220px 160px 220px 70px 90px 100px 150px;padding:9px 14px;font-weight:600;border-top:1px solid var(--line2)}
 .tr.th{font-size:11.5px;font-weight:800;color:#55544F;background:var(--field);border-top:0;border-bottom:1px solid var(--line)}
 .tr.missing{background:var(--redt);color:var(--red);border-top-color:var(--redl);font-weight:700}
 .tr .mono{font-family:var(--mono)}
